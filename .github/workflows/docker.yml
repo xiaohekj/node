@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '镜像版本标签，例如 v1.0.0（留空则只推 sha-<短哈希>）'
+        description: '额外推送的版本标签，例如 v2.0.0（留空则只推 latest）'
         required: false
         default: ''
       latest:
@@ -54,9 +54,8 @@ jobs:
         with:
           images: ${{ steps.img.outputs.name }}
           tags: |
-            type=sha,format=short
-            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
             type=raw,value=latest,enable=${{ github.event.inputs.latest == 'true' }}
+            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
           labels: |
             org.opencontainers.image.title=subdock
             org.opencontainers.image.description=Minimal subscription service for Clash / V2RayN / sing-box

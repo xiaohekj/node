@@ -1,19 +1,19 @@
 {
   "name": "subdock",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "极简自托管订阅服务：同一份节点配置输出 Clash / V2RayN / sing-box 三种格式",
+  "description": "单容器节点服务：内置 sing-box 内核，一个订阅地址自动适配 Clash / V2RayN / sing-box",
   "main": "index.js",
   "license": "MIT",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node index.js",
-    "check": "node --check index.js"
+    "check": "node --check index.js",
+    "print-config": "node index.js --print-config"
   },
   "dependencies": {
-    "js-yaml": "4.3.2",
-    "pg": "8.23.1"
+    "js-yaml": "4.3.2"
   }
 }
