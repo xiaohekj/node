@@ -95,8 +95,9 @@ jobs:
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}@${{ needs.build.outputs.digest }}"
           echo "使用镜像 $IMAGE"
           docker run -d --name subdock -p 3000:3000 \
-            -e ADMIN_PASSWORD=smoke-test-password \
-            -e PUBLIC_BASE_URL=http://127.0.0.1:3000 \
+            -e SEED=smoke-test-seed-0123456789 \
+            -e SUB_TOKEN=smoketoken000000000000 \
+            -e PUBLIC_HOST=127.0.0.1 \
             "$IMAGE"
 
       - name: 等待健康检查
@@ -112,18 +113,28 @@ jobs:
           docker logs subdock
           exit 1
 
-      - name: 校验路由行为
+      - name: 校验订阅输出
         run: |
           set -e
           code_root=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/)
-          code_sub=$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:3000/sub/does-not-exist?target=clash')
-          code_api=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/nodes)
+          code_bad=$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:3000/sub/does-not-exist')
+          code_sub=$(curl -s -o /tmp/sub.b64 -w '%{http_code}' 'http://127.0.0.1:3000/sub/smoketoken000000000000')
+          code_clash=$(curl -s -o /tmp/sub.yaml -w '%{http_code}' \
+            -A 'clash-verge/v2.0.0' 'http://127.0.0.1:3000/sub/smoketoken000000000000')
           echo "GET / => $code_root"
-          echo "GET /sub/<invalid> => $code_sub"
-          echo "GET /api/nodes => $code_api"
+          echo "GET /sub/<invalid> => $code_bad"
+          echo "GET /sub/<valid> => $code_sub"
+          echo "GET /sub/<valid> (clash UA) => $code_clash"
           test "$code_root" = "200"
-          test "$code_sub" = "404"
-          test "$code_api" = "401"
+          test "$code_bad" = "404"
+          test "$code_sub" = "200"
+          test "$code_clash" = "200"
+          base64 -d /tmp/sub.b64 > /tmp/sub.txt
+          head -c 120 /tmp/sub.txt; echo
+          grep -q '^vless://' /tmp/sub.txt
+          grep -q 'type=ws' /tmp/sub.txt
+          grep -q 'proxies:' /tmp/sub.yaml
+          grep -q 'proxy-groups:' /tmp/sub.yaml
 
       - name: 输出容器日志
         if: always()
