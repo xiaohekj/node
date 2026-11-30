@@ -471,7 +471,12 @@ function startCloudflared() {
     if (shuttingDown) return;
     warn(`cloudflared 退出（code=${code} signal=${signal}）`);
   });
-  log(ARGO_TOKEN ? 'cloudflared 已启动（固定隧道）' : 'cloudflared 已启动（临时隧道）');
+  if (ARGO_TOKEN) {
+    log('cloudflared 已启动（固定隧道）');
+    log(`Cloudflare 后台的 Public Hostname 必须指向 http://localhost:${PORT}（与 PORT 一致）`);
+  } else {
+    log('cloudflared 已启动（临时隧道）');
+  }
 }
 
 // ---------------------------------------------------------------- HTTP
