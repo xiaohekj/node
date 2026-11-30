@@ -102,6 +102,28 @@ https://<你的域名>/sub/<SUB_TOKEN>
 
 其余全部写死在 `index.js`：协议集合、端口集合、WS 路径、early data 参数。
 
+### 两种配置方式
+
+**方式一：改代码**（平台上什么都不用配）
+
+`index.js` 顶部有一个 `LOCAL_CONFIG` 块，直接把值填进去：
+
+```js
+const LOCAL_CONFIG = {
+  ARGO_TOKEN: '',        // 固定隧道 token；留空 → 自动用临时隧道
+  ARGO_DOMAIN: '',       // 固定隧道域名，如 node.example.com
+  SUB_PATH: '/sub',
+  CF_HOSTS: 'saas.sin.fan',
+  // ...
+};
+```
+
+**方式二：环境变量**（优先级更高，会覆盖 `LOCAL_CONFIG` 同名项）
+
+优先级：**环境变量 > LOCAL_CONFIG > 内置默认**。
+
+> ⚠️ 本仓库是公开仓库。把 `ARGO_TOKEN` 写进公开代码等于公开密钥，别人拿到就能用你的隧道。要写死请用私有副本，公开仓库请走环境变量。
+
 ### 不设置 `ARGO_TOKEN` / `ARGO_DOMAIN` 会怎样
 
 服务照常启动，但有三处实际影响：

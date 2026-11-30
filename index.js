@@ -36,37 +36,69 @@ const PUBLIC_PORTS = [443, 2053];
 const EARLY_DATA = 2048;
 const EARLY_HEADER = 'Sec-WebSocket-Protocol';
 
+// ---------------------------------------------------------------- 本地配置区
+
+/**
+ * 可以直接改这里，不必在平台上加环境变量。
+ * 优先级：环境变量 > 这里的值 > 内置默认。
+ *
+ * 注意：本仓库是公开仓库。把 ARGO_TOKEN 写进公开代码 = 公开密钥，
+ * 别人拿到就能用你的隧道。要写死请建私有副本，或改用平台环境变量。
+ */
+const LOCAL_CONFIG = {
+  ARGO_TOKEN: '',        // 固定隧道 token；留空则自动用临时隧道
+  ARGO_DOMAIN: '',       // 固定隧道域名，如 node.example.com
+  ARGO_QUICK: '',        // '1' 强制走临时隧道；留空 = 没固定隧道时自动开
+  DISABLE_TUNNEL: '',    // '1' 完全不用隧道（只连平台域名）
+  SEED: '',              // 兜底种子；留空则由 token 派生，都没有则每次随机
+  PUBLIC_HOST: '',       // 节点域名；留空用 ARGO_DOMAIN，再空则跟随请求 Host
+  NODE_NAME: 'subdock',
+  SUB_PATH: '/sub',      // 订阅路径，可改成 /s
+  SUB_TOKEN: '',         // 留空 = 派生 12 位；none = 关闭校验
+  CF_HOSTS: 'saas.sin.fan',  // 优选入口；none 关闭
+  IP_STRATEGY: 'prefer_ipv4',
+  PORT: '3000',
+};
+
+/** 取值优先级：环境变量 > LOCAL_CONFIG > 内置默认 */
+function cfg(key, fallback = '') {
+  const fromEnv = process.env[key];
+  if (fromEnv !== undefined && String(fromEnv).trim() !== '') return String(fromEnv).trim();
+  const fromCode = LOCAL_CONFIG[key];
+  if (fromCode !== undefined && String(fromCode).trim() !== '') return String(fromCode).trim();
+  return fallback;
+}
+
+const isOn = (v) => /^(1|true|yes|on)$/i.test(String(v || ''));
+
 // ---------------------------------------------------------------- 运行参数
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(cfg('PORT', '3000'));
 const HOST = process.env.HOST || '0.0.0.0';
 const SINGBOX_BIN = process.env.SINGBOX_BIN || '/usr/local/bin/sing-box';
 const CLOUDFLARED_BIN = process.env.CLOUDFLARED_BIN || '/usr/local/bin/cloudflared';
-const DISABLE_SINGBOX = /^(1|true|yes)$/i.test(String(process.env.DISABLE_SINGBOX || ''));
+const DISABLE_SINGBOX = isOn(process.env.DISABLE_SINGBOX);
 const RUN_DIR = process.env.RUN_DIR || '/tmp';
 
-const ARGO_TOKEN = String(process.env.ARGO_TOKEN || '').trim();
-const ARGO_DOMAIN = String(process.env.ARGO_DOMAIN || '').trim().toLowerCase();
-const DISABLE_TUNNEL = /^(1|true|yes)$/i.test(String(process.env.DISABLE_TUNNEL || ''));
-// 没配固定隧道时默认自动开临时隧道（开箱即用），可用 DISABLE_TUNNEL=1 关闭
-const ARGO_QUICK = !DISABLE_TUNNEL
-  && (/^(1|true|yes)$/i.test(String(process.env.ARGO_QUICK || '')) || (!ARGO_TOKEN && !ARGO_DOMAIN));
+const ARGO_TOKEN = cfg('ARGO_TOKEN');
+const ARGO_DOMAIN = cfg('ARGO_DOMAIN').toLowerCase();
+const DISABLE_TUNNEL = isOn(cfg('DISABLE_TUNNEL'));
+// 没配固定隧道时默认自动开临时隧道（开箱即用），DISABLE_TUNNEL=1 可关闭
+const ARGO_QUICK = !DISABLE_TUNNEL && (isOn(cfg('ARGO_QUICK')) || (!ARGO_TOKEN && !ARGO_DOMAIN));
 
-const NODE_NAME = String(process.env.NODE_NAME || 'subdock').trim().slice(0, 24) || 'subdock';
-const PUBLIC_HOST = String(process.env.PUBLIC_HOST || ARGO_DOMAIN || '')
-  .trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+const NODE_NAME = cfg('NODE_NAME', 'subdock').slice(0, 24) || 'subdock';
+const PUBLIC_HOST = (cfg('PUBLIC_HOST') || ARGO_DOMAIN)
+  .toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
 // 容器一般只有 IPv4，双栈域名若先试 IPv6 会等 5 秒超时
-const IP_STRATEGY = String(process.env.IP_STRATEGY || 'prefer_ipv4').trim();
+const IP_STRATEGY = cfg('IP_STRATEGY', 'prefer_ipv4');
 
-// 订阅路径前缀：默认 /sub，可用 SUB_PATH 改成 /s、/abc 等
-const SUB_PATH = (String(process.env.SUB_PATH || '/sub').trim().replace(/\/+$/, '') || '/sub').replace(/^(?!\/)/, '/');
+// 订阅路径前缀：默认 /sub，可改成 /s、/abc
+const SUB_PATH = (cfg('SUB_PATH', '/sub').replace(/\/+$/, '') || '/sub').replace(/^(?!\/)/, '/');
 
 // 优选入口：客户端连这些 CF 前置域名，SNI/Host 仍是自己的隧道域名
-// 默认写死一个，域名失效或不想用时设 CF_HOSTS=none 关闭，也可逗号分隔换一批
 const DEFAULT_CF_HOSTS = 'saas.sin.fan';
 const CF_HOSTS = (() => {
-  const raw = process.env.CF_HOSTS === undefined ? DEFAULT_CF_HOSTS : String(process.env.CF_HOSTS);
-  const text = raw.trim().toLowerCase();
+  const text = cfg('CF_HOSTS', DEFAULT_CF_HOSTS).toLowerCase();
   if (!text || ['none', 'off', '0', 'false'].includes(text)) return [];
   return text.split(',').map((s) => s.trim()).filter(Boolean);
 })();
@@ -79,7 +111,7 @@ const warn = (...a) => console.error(nowIso(), ...a);
 
 // 优先级：显式 SEED > 由隧道 token 派生 > 临时随机
 // 用 token 派生时，同一个隧道永远得到同一套参数，且各部署互不相同
-const explicitSeed = String(process.env.SEED || '').trim();
+const explicitSeed = cfg('SEED');
 const derivedFromToken = !explicitSeed && !!ARGO_TOKEN;
 const generatedSeed = (!explicitSeed && !ARGO_TOKEN) ? crypto.randomBytes(18).toString('base64url') : null;
 const SEED = explicitSeed || (derivedFromToken ? `argo:${ARGO_TOKEN}` : generatedSeed);
@@ -103,7 +135,7 @@ function deriveUuid(label) {
 const UUID = String(process.env.UUID || '').trim() || deriveUuid('vless-uuid');
 const TROJAN_PASSWORD = deriveToken('trojan-password', 24);
 // 订阅令牌：默认派生（24 位）。设 SUB_TOKEN=none 可关闭，变成纯 /sub
-const RAW_SUB_TOKEN = String(process.env.SUB_TOKEN === undefined ? '' : process.env.SUB_TOKEN).trim();
+const RAW_SUB_TOKEN = cfg('SUB_TOKEN');
 const subTokenDisabled = ['none', 'off', '0', 'false', '-'].includes(RAW_SUB_TOKEN.toLowerCase());
 const SUB_TOKEN = subTokenDisabled ? '' : (RAW_SUB_TOKEN || deriveToken('sub-token', 12));
 
@@ -168,11 +200,11 @@ function buildNodes(hostHeader) {
     if (extra && !hosts.includes(extra)) hosts.push(extra);
   }
 
-  // 端口：没有隧道时只有 443 能用（平台边缘只开 80/443），2053 仅在 CF 隧道下有效
-  const ports = (ARGO_TOKEN || ARGO_QUICK || ARGO_DOMAIN) ? PUBLIC_PORTS : [443];
-
   const nodes = [];
   for (const host of hosts) {
+    // 平台域名只有 80/443；2053 是 Cloudflare 专属的备用 HTTPS 端口，只对隧道域名有效
+    const isTunnelHost = (host === ARGO_DOMAIN && !!ARGO_DOMAIN) || (host === tunnelDomain && !!tunnelDomain);
+    const ports = isTunnelHost ? PUBLIC_PORTS : [443];
     for (const port of ports) {
       for (const proto of PROTOCOLS) {
         nodes.push({
