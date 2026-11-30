@@ -91,7 +91,6 @@ https://<你的域名>/sub/<SUB_TOKEN>
 |---|---|---|
 | `NODE_NAME` | `subdock` | 节点名前缀，显示为 `subdock-vless-443` |
 | `PUBLIC_HOST` | 空 | 覆盖节点域名；留空则用 `ARGO_DOMAIN`，再空则跟随请求 Host |
-| `IP_STRATEGY` | `prefer_ipv4` | 出站解析策略，避免 IPv6 拨号超时 |
 | `SUB_PATH` | `/sub` | 订阅路径前缀，可改成 `/s`、`/abc`（缺前导斜杠会自动补） |
 | `SUB_TOKEN` | 派生 12 位 | 自定义令牌；填 `none` 关闭校验，直接用 `SUB_PATH` |
 | `CF_HOSTS` | `saas.sin.fan` | 「优选入口」用的 CF 前置域名，逗号分隔；填 `none` 关闭 |
@@ -241,6 +240,7 @@ Zero Trust → Networks → **Tunnels** → Create a tunnel → 选 **Cloudflare
 
 - 仅 WS 系协议（平台限制所致）
 - 端口 `2053` 只在 Cloudflare 隧道下有效；若不走 CF 而是直连平台域名，只有 `443` 可用，另外两个节点连不上，删掉即可
+- 出站**不要**加 `domain_strategy`：它在 sing-box 1.12 弃用、**1.14.0 已移除**，写了会让 `sing-box check` 直接失败
 - 无管理后台，改参数靠环境变量 + 重新部署
 - 无二维码
 - 单用户单令牌
