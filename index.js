@@ -66,10 +66,12 @@ const warn = (...a) => console.error(nowIso(), ...a);
 
 // ---------------------------------------------------------------- 参数推导
 
-// 有隧道 token 就用它派生：同一个隧道永远得到同一套参数，且各部署互不相同
-const derivedFromToken = !!ARGO_TOKEN;
-const generatedSeed = (!derivedFromToken && !process.env.SEED) ? crypto.randomBytes(18).toString('base64url') : null;
-const SEED = derivedFromToken ? `argo:${ARGO_TOKEN}` : (String(process.env.SEED || '').trim() || generatedSeed);
+// 优先级：显式 SEED > 由隧道 token 派生 > 临时随机
+// 用 token 派生时，同一个隧道永远得到同一套参数，且各部署互不相同
+const explicitSeed = String(process.env.SEED || '').trim();
+const derivedFromToken = !explicitSeed && !!ARGO_TOKEN;
+const generatedSeed = (!explicitSeed && !ARGO_TOKEN) ? crypto.randomBytes(18).toString('base64url') : null;
+const SEED = explicitSeed || (derivedFromToken ? `argo:${ARGO_TOKEN}` : generatedSeed);
 
 function hmac(label) {
   return crypto.createHmac('sha256', SEED).update(label).digest();
@@ -534,10 +536,10 @@ function main() {
     return;
   }
 
-  if (!derivedFromToken && !process.env.SEED) {
+  if (generatedSeed) {
     warn('====================================================');
     warn(' 未设置 ARGO_TOKEN 也没有 SEED，已生成临时种子：');
-    warn(`   ${SEED}`);
+    warn(`   ${generatedSeed}`);
     warn(' 重启后节点参数和订阅地址都会变化，长期使用请配固定隧道。');
     warn('====================================================');
   }
