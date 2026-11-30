@@ -3,8 +3,11 @@
 /**
  * subdock —— 单容器节点服务
  *
- * 一份参数（由 SEED 确定性推导）→ 跑 sing-box（VLESS-WS）→ 同一个订阅地址按客户端自动输出
- * Clash / V2RayN / sing-box 三种格式。无后台、无数据库、重启后参数不变。
+ * 内置 sing-box，开箱生成 6 个节点（vless / vmess / trojan × 443 / 2053），
+ * 同一个订阅地址按客户端 UA 自动输出 Clash / V2RayN / sing-box 三种格式。
+ *
+ * 设计目标：环境变量尽量少。有 ARGO_TOKEN 时，UUID 与订阅令牌由它派生，
+ * 因此只需要 ARGO_TOKEN + ARGO_DOMAIN 两项，其余全部写死在代码里。
  */
 
 const http = require('node:http');
@@ -17,27 +20,45 @@ const yaml = require('js-yaml');
 
 const VERSION = require('./package.json').version;
 
+// ---------------------------------------------------------------- 写死的默认值
+
+// 协议 → 入站内部端口 + WebSocket 路径（客户端链接里的 path）
+const PROTOCOLS = [
+  { id: 'vless', port: 3001, wsPath: '/vless' },
+  { id: 'vmess', port: 3002, wsPath: '/vmess' },
+  { id: 'trojan', port: 3003, wsPath: '/trojan' },
+];
+
+// 对外端口：443 是标准端口，2053 是 Cloudflare 支持的备用 HTTPS 端口
+const PUBLIC_PORTS = [443, 2053];
+
+// early data：减少 WS 握手往返，2048 是客户端与服务端都能接受的值
+const EARLY_DATA = 2048;
+const EARLY_HEADER = 'Sec-WebSocket-Protocol';
+
+const SUB_PATH = '/sub';
+
 // ---------------------------------------------------------------- 运行参数
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
-const SINGBOX_PORT = Number(process.env.SINGBOX_PORT || 3001);
 const SINGBOX_BIN = process.env.SINGBOX_BIN || '/usr/local/bin/sing-box';
 const CLOUDFLARED_BIN = process.env.CLOUDFLARED_BIN || '/usr/local/bin/cloudflared';
 const DISABLE_SINGBOX = /^(1|true|yes)$/i.test(String(process.env.DISABLE_SINGBOX || ''));
 const RUN_DIR = process.env.RUN_DIR || '/tmp';
 
-const SEED_INPUT = String(process.env.SEED || '').trim();
-const NODE_NAME = String(process.env.NODE_NAME || 'subdock').trim().slice(0, 32) || 'subdock';
-const PUBLIC_HOST = String(process.env.PUBLIC_HOST || '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
-const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 443);
-const WS_PATH = String(process.env.WS_PATH || '/ws').trim() || '/ws';
-const SUB_PATH = String(process.env.SUB_PATH || '/sub').trim() || '/sub';
-const FORCE_TLS = !/^(0|false|no)$/i.test(String(process.env.FORCE_TLS || 'true'));
-
 const ARGO_TOKEN = String(process.env.ARGO_TOKEN || '').trim();
-const ARGO_DOMAIN = String(process.env.ARGO_DOMAIN || '').trim();
-const ARGO_QUICK = /^(1|true|yes)$/i.test(String(process.env.ARGO_QUICK || ''));
+const ARGO_DOMAIN = String(process.env.ARGO_DOMAIN || '').trim().toLowerCase();
+const DISABLE_TUNNEL = /^(1|true|yes)$/i.test(String(process.env.DISABLE_TUNNEL || ''));
+// 没配固定隧道时默认自动开临时隧道（开箱即用），可用 DISABLE_TUNNEL=1 关闭
+const ARGO_QUICK = !DISABLE_TUNNEL
+  && (/^(1|true|yes)$/i.test(String(process.env.ARGO_QUICK || '')) || (!ARGO_TOKEN && !ARGO_DOMAIN));
+
+const NODE_NAME = String(process.env.NODE_NAME || 'subdock').trim().slice(0, 24) || 'subdock';
+const PUBLIC_HOST = String(process.env.PUBLIC_HOST || ARGO_DOMAIN || '')
+  .trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+// 容器一般只有 IPv4，双栈域名若先试 IPv6 会等 5 秒超时
+const IP_STRATEGY = String(process.env.IP_STRATEGY || 'prefer_ipv4').trim();
 
 const nowIso = () => new Date().toISOString();
 const log = (...a) => console.log(nowIso(), ...a);
@@ -45,8 +66,10 @@ const warn = (...a) => console.error(nowIso(), ...a);
 
 // ---------------------------------------------------------------- 参数推导
 
-const generatedSeed = SEED_INPUT ? null : crypto.randomBytes(18).toString('base64url');
-const SEED = SEED_INPUT || generatedSeed;
+// 有隧道 token 就用它派生：同一个隧道永远得到同一套参数，且各部署互不相同
+const derivedFromToken = !!ARGO_TOKEN;
+const generatedSeed = (!derivedFromToken && !process.env.SEED) ? crypto.randomBytes(18).toString('base64url') : null;
+const SEED = derivedFromToken ? `argo:${ARGO_TOKEN}` : (String(process.env.SEED || '').trim() || generatedSeed);
 
 function hmac(label) {
   return crypto.createHmac('sha256', SEED).update(label).digest();
@@ -56,48 +79,54 @@ function deriveToken(label, length) {
   return hmac(label).toString('base64url').slice(0, length);
 }
 
-function deriveUuid() {
-  const b = Buffer.from(hmac('vless-uuid').subarray(0, 16));
+function deriveUuid(label) {
+  const b = Buffer.from(hmac(label).subarray(0, 16));
   b[6] = (b[6] & 0x0f) | 0x40;
   b[8] = (b[8] & 0x3f) | 0x80;
   const h = b.toString('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-const UUID = String(process.env.UUID || '').trim() || deriveUuid();
+const UUID = String(process.env.UUID || '').trim() || deriveUuid('vless-uuid');
+const TROJAN_PASSWORD = deriveToken('trojan-password', 24);
 const SUB_TOKEN = String(process.env.SUB_TOKEN || '').trim() || deriveToken('sub-token', 24);
-// 容器通常只有 IPv4，双栈域名若先试 IPv6 会等超时（5s+），这里默认优先 IPv4
-const IP_STRATEGY = String(process.env.IP_STRATEGY || 'prefer_ipv4').trim();
 
 // 隧道域名：固定隧道用 ARGO_DOMAIN；临时隧道启动后解析
 let tunnelDomain = ARGO_DOMAIN;
 
 // ---------------------------------------------------------------- sing-box 配置
 
+function buildInbound(proto) {
+  const common = {
+    type: proto.id,
+    tag: `${proto.id}-ws`,
+    listen: '127.0.0.1',
+    listen_port: proto.port,
+    transport: {
+      type: 'ws',
+      path: proto.wsPath,
+      max_early_data: EARLY_DATA,
+      early_data_header_name: EARLY_HEADER,
+    },
+  };
+  if (proto.id === 'vless') common.users = [{ uuid: UUID }];
+  if (proto.id === 'vmess') common.users = [{ name: 'subdock', uuid: UUID, alterId: 0 }];
+  if (proto.id === 'trojan') common.users = [{ name: 'subdock', password: TROJAN_PASSWORD }];
+  return common;
+}
+
 function buildSingboxConfig() {
   return {
     log: { level: 'warn', timestamp: true },
-    inbounds: [{
-      type: 'vless',
-      tag: 'vless-ws',
-      listen: '127.0.0.1',
-      listen_port: SINGBOX_PORT,
-      users: [{ uuid: UUID }],
-      transport: {
-        type: 'ws',
-        path: WS_PATH,
-        max_early_data: 2048,
-        early_data_header_name: 'Sec-WebSocket-Protocol',
-      },
-    }],
+    inbounds: PROTOCOLS.map(buildInbound),
     outbounds: [{ type: 'direct', tag: 'direct', domain_strategy: IP_STRATEGY }],
   };
 }
 
-// ---------------------------------------------------------------- 订阅渲染
+// ---------------------------------------------------------------- 节点生成
 
 function stripPort(hostHeader) {
-  const raw = String(hostHeader || '').trim();
+  const raw = String(hostHeader || '').trim().toLowerCase();
   if (!raw) return '';
   if (raw.startsWith('[')) {
     const end = raw.indexOf(']');
@@ -109,41 +138,75 @@ function stripPort(hostHeader) {
 }
 
 function buildNodes(hostHeader) {
-  const host = PUBLIC_HOST || stripPort(hostHeader);
-  if (!host) return [];
+  const requestHost = stripPort(hostHeader);
+  const hosts = [];
+  const primary = PUBLIC_HOST || requestHost;
+  if (primary) hosts.push(primary);
+  if (ARGO_DOMAIN && !hosts.includes(ARGO_DOMAIN)) hosts.push(ARGO_DOMAIN);
+
   const nodes = [];
-  const push = (suffix, server) => {
-    nodes.push({
-      name: `${NODE_NAME}-${suffix}`,
-      server,
-      port: PUBLIC_PORT,
-      tls: FORCE_TLS,
-      sni: server,
-      host: server,
-      path: WS_PATH,
-      uuid: UUID,
-    });
-  };
-  push('1', host);
-  if (tunnelDomain && tunnelDomain !== host) push('2', tunnelDomain);
+  for (const host of hosts) {
+    for (const port of PUBLIC_PORTS) {
+      for (const proto of PROTOCOLS) {
+        nodes.push({
+          proto: proto.id,
+          name: `${NODE_NAME}-${proto.id}-${port}`,
+          server: host,
+          port,
+          sni: host,
+          hostHeader: host,
+          wsPath: proto.wsPath,
+          uuid: UUID,
+          password: TROJAN_PASSWORD,
+        });
+      }
+    }
+  }
   return nodes;
 }
 
+// ---------------------------------------------------------------- 订阅渲染
+
+function prune(v) {
+  if (Array.isArray(v)) {
+    const a = v.map(prune).filter((x) => x !== undefined);
+    return a.length ? a : undefined;
+  }
+  if (v && typeof v === 'object') {
+    const o = {};
+    for (const [k, x] of Object.entries(v)) {
+      const c = prune(x);
+      if (c !== undefined) o[k] = c;
+    }
+    return Object.keys(o).length ? o : undefined;
+  }
+  if (v === null || v === undefined || v === '') return undefined;
+  return v;
+}
+
 function clashProxy(n) {
-  return prune({
+  const base = {
     name: n.name,
-    type: 'vless',
+    type: n.proto,
     server: n.server,
     port: n.port,
-    uuid: n.uuid,
     udp: true,
-    tls: n.tls,
+    tls: true,
     network: 'ws',
     servername: n.sni,
     'skip-cert-verify': false,
     'client-fingerprint': 'chrome',
-    'ws-opts': { path: n.path, headers: { Host: n.host } },
-  });
+    'ws-opts': {
+      path: `${n.wsPath}?ed=${EARLY_DATA}`,
+      headers: { Host: n.hostHeader },
+      'max-early-data': EARLY_DATA,
+      'early-data-header-name': EARLY_HEADER,
+    },
+  };
+  if (n.proto === 'vless') base.uuid = n.uuid;
+  if (n.proto === 'vmess') Object.assign(base, { uuid: n.uuid, alterId: 0, cipher: 'auto' });
+  if (n.proto === 'trojan') base.password = n.password;
+  return prune(base);
 }
 
 function buildClash(nodes) {
@@ -182,29 +245,63 @@ function buildClash(nodes) {
 
 function buildV2ray(nodes) {
   return nodes.map((n) => {
+    const fullPath = `${n.wsPath}?ed=${EARLY_DATA}`;
+    const name = encodeURIComponent(n.name);
+    if (n.proto === 'vmess') {
+      const payload = {
+        v: '2',
+        ps: n.name,
+        add: n.server,
+        port: String(n.port),
+        id: n.uuid,
+        aid: '0',
+        scy: 'auto',
+        net: 'ws',
+        type: 'none',
+        host: n.hostHeader,
+        path: fullPath,
+        tls: 'tls',
+        sni: n.sni,
+        alpn: '',
+        fp: 'chrome',
+      };
+      return `vmess://${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')}`;
+    }
     const q = new URLSearchParams({
       encryption: 'none',
-      security: n.tls ? 'tls' : 'none',
-      type: 'ws',
-      host: n.host,
-      path: n.path,
+      security: 'tls',
       sni: n.sni,
       fp: 'chrome',
+      type: 'ws',
+      host: n.hostHeader,
+      path: fullPath,
     });
-    return `vless://${n.uuid}@${n.server}:${n.port}?${q.toString()}#${encodeURIComponent(n.name)}`;
+    if (n.proto === 'vless') return `vless://${n.uuid}@${n.server}:${n.port}?${q.toString()}#${name}`;
+    return `trojan://${encodeURIComponent(n.password)}@${n.server}:${n.port}?${q.toString()}#${name}`;
   }).join('\n') + '\n';
 }
 
 function buildSingbox(nodes) {
-  const outbounds = nodes.map((n) => ({
-    type: 'vless',
-    tag: n.name,
-    server: n.server,
-    server_port: n.port,
-    uuid: n.uuid,
-    tls: { enabled: n.tls, server_name: n.sni, utls: { enabled: true, fingerprint: 'chrome' } },
-    transport: { type: 'ws', path: n.path, headers: { Host: n.host } },
-  }));
+  const outbounds = nodes.map((n) => {
+    const o = {
+      type: n.proto,
+      tag: n.name,
+      server: n.server,
+      server_port: n.port,
+      tls: { enabled: true, server_name: n.sni, utls: { enabled: true, fingerprint: 'chrome' } },
+      transport: {
+        type: 'ws',
+        path: n.wsPath,
+        headers: { Host: n.hostHeader },
+        max_early_data: EARLY_DATA,
+        early_data_header_name: EARLY_HEADER,
+      },
+    };
+    if (n.proto === 'vless') o.uuid = n.uuid;
+    if (n.proto === 'vmess') Object.assign(o, { uuid: n.uuid, security: 'auto', alter_id: 0 });
+    if (n.proto === 'trojan') o.password = n.password;
+    return o;
+  });
   const tags = outbounds.map((o) => o.tag);
   outbounds.push({ type: 'selector', tag: 'proxy', outbounds: ['auto'].concat(tags), default: 'auto' });
   outbounds.push({ type: 'urltest', tag: 'auto', outbounds: tags, url: 'https://www.gstatic.com/generate_204', interval: '5m', tolerance: 50 });
@@ -217,23 +314,6 @@ function buildSingbox(nodes) {
   };
 }
 
-function prune(v) {
-  if (Array.isArray(v)) {
-    const a = v.map(prune).filter((x) => x !== undefined);
-    return a.length ? a : undefined;
-  }
-  if (v && typeof v === 'object') {
-    const o = {};
-    for (const [k, x] of Object.entries(v)) {
-      const c = prune(x);
-      if (c !== undefined) o[k] = c;
-    }
-    return Object.keys(o).length ? o : undefined;
-  }
-  if (v === null || v === undefined || v === '') return undefined;
-  return v;
-}
-
 // ---------------------------------------------------------------- 客户端识别
 
 function detectTarget(req, url) {
@@ -243,7 +323,7 @@ function detectTarget(req, url) {
   if (forced === 'v2rayn' || forced === 'v2ray' || forced === 'base64') return 'v2rayn';
 
   const ua = String(req.headers['user-agent'] || '').toLowerCase();
-  if (/clash|mihomo|stash|verge|meta/.test(ua)) return 'clash';
+  if (/clash|mihomo|stash|verge/.test(ua)) return 'clash';
   if (/sing-?box|sagernet|sfa|sfi|sfm|sft/.test(ua)) return 'singbox';
   return 'v2rayn';
 }
@@ -260,9 +340,8 @@ function startSingbox() {
     log('DISABLE_SINGBOX=1，跳过 sing-box 启动');
     return;
   }
-  const cfg = buildSingboxConfig();
   const cfgPath = path.join(RUN_DIR, 'sing-box.json');
-  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+  fs.writeFileSync(cfgPath, JSON.stringify(buildSingboxConfig(), null, 2));
 
   const check = spawnSync(SINGBOX_BIN, ['check', '-c', cfgPath], { encoding: 'utf8' });
   if (check.error) {
@@ -278,18 +357,18 @@ function startSingbox() {
   singboxProc = spawn(SINGBOX_BIN, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
   singboxProc.stdout.on('data', (d) => process.stdout.write(`[sing-box] ${d}`));
   singboxProc.stderr.on('data', (d) => process.stderr.write(`[sing-box] ${d}`));
+  singboxProc.on('error', (e) => warn(`无法启动 sing-box：${e.message}`));
   singboxProc.on('exit', (code, signal) => {
     singboxProc = null;
     if (shuttingDown) return;
     warn(`sing-box 退出（code=${code} signal=${signal}），3 秒后重启`);
     restartTimer = setTimeout(startSingbox, 3000);
   });
-  log(`sing-box 已启动，监听 127.0.0.1:${SINGBOX_PORT}${WS_PATH}`);
+  log(`sing-box 已启动：${PROTOCOLS.map((p) => `${p.wsPath}→127.0.0.1:${p.port}`).join(' ')}`);
 }
 
 function startCloudflared() {
-  if (!ARGO_TOKEN && !ARGO_QUICK) return;
-
+  if (!(ARGO_TOKEN || ARGO_QUICK)) return;
   const args = ARGO_TOKEN
     ? ['tunnel', '--no-autoupdate', 'run', '--token', ARGO_TOKEN]
     : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${PORT}`];
@@ -307,6 +386,7 @@ function startCloudflared() {
       }
     }
   });
+  cloudflaredProc.on('error', (e) => warn(`无法启动 cloudflared：${e.message}`));
   cloudflaredProc.on('exit', (code, signal) => {
     cloudflaredProc = null;
     if (shuttingDown) return;
@@ -343,8 +423,7 @@ function renderSubscription(req, url) {
   if (target === 'singbox') {
     return { status: 200, body: JSON.stringify(buildSingbox(nodes), null, 2), type: 'application/json; charset=utf-8', ext: 'json' };
   }
-  const plain = buildV2ray(nodes);
-  return { status: 200, body: Buffer.from(plain, 'utf8').toString('base64'), type: 'text/plain; charset=utf-8', ext: 'txt' };
+  return { status: 200, body: Buffer.from(buildV2ray(nodes), 'utf8').toString('base64'), type: 'text/plain; charset=utf-8', ext: 'txt' };
 }
 
 const server = http.createServer((req, res) => {
@@ -363,11 +442,11 @@ const server = http.createServer((req, res) => {
         version: VERSION,
         singbox: singboxProc ? 'running' : (DISABLE_SINGBOX ? 'disabled' : 'stopped'),
         tunnel: tunnelDomain || null,
+        nodes: buildNodes(req.headers.host).length,
         uptime: Math.round(process.uptime()),
       });
     }
     if (p === '/') {
-      // 不在这里输出真实令牌，避免任何访问者拿到订阅地址
       return send(res, 200, [
         'subdock is running',
         '',
@@ -393,19 +472,33 @@ const server = http.createServer((req, res) => {
   }
 });
 
-// WebSocket 升级：全部转发给 sing-box（它按 path 校验）
+// WebSocket 升级：按 path 转发到对应协议的 sing-box 入站
+function inboundPortFor(url) {
+  const clean = String(url || '').split('?')[0];
+  const hit = PROTOCOLS.find((p) => clean.startsWith(p.wsPath));
+  return hit ? hit.port : null;
+}
+
 server.on('upgrade', (req, socket, head) => {
-  const upstream = net.connect(SINGBOX_PORT, '127.0.0.1', () => {
-    const headerLines = [`${req.method} ${req.url} HTTP/1.1`];
+  const port = inboundPortFor(req.url);
+  if (!port) {
+    socket.destroy();
+    return;
+  }
+  const upstream = net.connect(port, '127.0.0.1', () => {
+    const lines = [`${req.method} ${req.url} HTTP/1.1`];
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
-      headerLines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+      lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
     }
-    upstream.write(headerLines.join('\r\n') + '\r\n\r\n');
+    upstream.write(lines.join('\r\n') + '\r\n\r\n');
     if (head && head.length) upstream.write(head);
     upstream.pipe(socket);
     socket.pipe(upstream);
   });
-  const destroy = () => { try { upstream.destroy(); } catch (_) { /* ignore */ } try { socket.destroy(); } catch (_) { /* ignore */ } };
+  const destroy = () => {
+    try { upstream.destroy(); } catch (_) { /* ignore */ }
+    try { socket.destroy(); } catch (_) { /* ignore */ }
+  };
   upstream.on('error', destroy);
   socket.on('error', destroy);
   socket.on('close', destroy);
@@ -441,24 +534,23 @@ function main() {
     return;
   }
 
-  if (generatedSeed) {
+  if (!derivedFromToken && !process.env.SEED) {
     warn('====================================================');
-    warn(' 未设置 SEED，已生成临时种子：');
-    warn(`   ${generatedSeed}`);
-    warn(' 该种子只在本次进程有效，重启后节点参数和订阅地址都会变。');
-    warn(' 生产环境请把 SEED 固定到环境变量里。');
+    warn(' 未设置 ARGO_TOKEN 也没有 SEED，已生成临时种子：');
+    warn(`   ${SEED}`);
+    warn(' 重启后节点参数和订阅地址都会变化，长期使用请配固定隧道。');
     warn('====================================================');
   }
 
-  log(`参数摘要：uuid=${UUID.slice(0, 8)}… sub=${SUB_PATH}/${SUB_TOKEN.slice(0, 6)}… ws=${WS_PATH}`);
-  if (!PUBLIC_HOST) log('未设置 PUBLIC_HOST，节点地址将使用请求的 Host 头');
+  log(`节点参数：uuid=${UUID.slice(0, 8)}… pass=${TROJAN_PASSWORD.slice(0, 6)}… sub=${SUB_PATH}/${SUB_TOKEN.slice(0, 6)}…`);
+  log(`节点数：${PROTOCOLS.length} 协议 × ${PUBLIC_PORTS.length} 端口 = ${PROTOCOLS.length * PUBLIC_PORTS.length}；入口域名：${PUBLIC_HOST || ARGO_DOMAIN || '跟随请求 Host'}`);
 
   startSingbox();
   startCloudflared();
 
   server.listen(PORT, HOST, () => {
     log(`subdock ${VERSION} 已启动：http://${HOST}:${PORT}`);
-    log(`订阅地址：https://${PUBLIC_HOST || '<your-domain>'}${SUB_PATH}/${SUB_TOKEN}`);
+    log(`订阅地址：https://${PUBLIC_HOST || ARGO_DOMAIN || '<your-domain>'}${SUB_PATH}/${SUB_TOKEN}`);
   });
 }
 
