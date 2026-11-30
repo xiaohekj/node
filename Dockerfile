@@ -9,6 +9,9 @@ LABEL org.opencontainers.image.title="subdock" \
       org.opencontainers.image.description="Self-hosted node service: sing-box + one subscription URL for Clash / V2RayN / sing-box" \
       org.opencontainers.image.licenses="MIT"
 
+# 显式设置 PATH，避免 /usr/local/bin 不在搜索路径里
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
 RUN apk add --no-cache \
       bash \
       ca-certificates \
@@ -20,15 +23,23 @@ RUN apk add --no-cache \
  && addgroup -S -g 10001 app \
  && adduser -S -u 10001 -G app -h /app app
 
-# sing-box 内核（官方静态二进制，按目标架构下载并立即自检）
+# sing-box 内核：Alpine 用 musl 变体（默认包是 glibc 动态链接，在 musl 上会 "not found"）
+ARG SINGBOX_FLAVOR=-musl
 RUN set -eux; \
     case "${TARGETARCH}" in amd64|arm64) ;; *) echo "unsupported arch: ${TARGETARCH}"; exit 1 ;; esac; \
-    curl -fsSL -o /tmp/sb.tgz \
-      "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${TARGETARCH}.tar.gz"; \
-    tar -xzf /tmp/sb.tgz -C /tmp; \
-    install -m 0755 "/tmp/sing-box-${SINGBOX_VERSION}-linux-${TARGETARCH}/sing-box" /usr/local/bin/sing-box; \
-    rm -rf /tmp/sb.tgz "/tmp/sing-box-${SINGBOX_VERSION}-linux-${TARGETARCH}"; \
-    sing-box version
+    mkdir -p /tmp/sb; got=""; \
+    for flavor in "${SINGBOX_FLAVOR}" ""; do \
+      url="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${TARGETARCH}${flavor}.tar.gz"; \
+      if curl -fsSL -o /tmp/sb.tgz "$url"; then got="$url"; break; fi; \
+      echo "download failed: $url"; \
+    done; \
+    test -n "$got" || { echo "no usable sing-box archive"; exit 1; }; \
+    echo "downloaded: $got"; \
+    tar -xzf /tmp/sb.tgz -C /tmp/sb; \
+    install -m 0755 "$(find /tmp/sb -type f -name sing-box | head -n 1)" /usr/local/bin/sing-box; \
+    rm -rf /tmp/sb /tmp/sb.tgz; \
+    ls -l /usr/local/bin/sing-box; \
+    /usr/local/bin/sing-box version
 
 # cloudflared：可选，用于 Cloudflare 固定/临时隧道
 RUN set -eux; \
@@ -36,7 +47,7 @@ RUN set -eux; \
       curl -fsSL -o /usr/local/bin/cloudflared \
         "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH}"; \
       chmod 0755 /usr/local/bin/cloudflared; \
-      cloudflared --version; \
+      /usr/local/bin/cloudflared --version; \
     fi
 
 WORKDIR /app

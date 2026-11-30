@@ -162,7 +162,7 @@ docker run -d --name subdock -p 3000:3000 \
 
 | 检查项 | 状态 | 原因 |
 |---|---|---|
-| Docker 镜像构建与启动 | 未执行 | 本机无 Docker |
+| Docker 镜像构建与启动 | 未通过（已修） | 首次 CI 构建在安装 sing-box 时失败：默认包是 glibc 动态链接，在 Alpine(musl) 上报 `not found`；已改用官方 `-musl` 变体，待重新构建验证 |
 | `sing-box check` 真机校验 | 未执行 | 官方二进制下载超时（GitHub 资产限速）；容器启动时会自动执行该校验，失败即退出 |
 | 真实客户端导入 | 未验证 | 环境内无 Clash / sing-box / v2rayN / Shadowrocket |
 | 端到端连通性（能否真的上网） | 未验证 | 需要真实域名 + 客户端 |
