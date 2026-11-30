@@ -163,11 +163,17 @@ function buildNodes(hostHeader) {
   const hosts = [];
   const primary = PUBLIC_HOST || requestHost;
   if (primary) hosts.push(primary);
-  if (ARGO_DOMAIN && !hosts.includes(ARGO_DOMAIN)) hosts.push(ARGO_DOMAIN);
+  // 固定隧道域名、以及临时隧道解析出来的域名，都各给一组节点
+  for (const extra of [ARGO_DOMAIN, tunnelDomain]) {
+    if (extra && !hosts.includes(extra)) hosts.push(extra);
+  }
+
+  // 端口：没有隧道时只有 443 能用（平台边缘只开 80/443），2053 仅在 CF 隧道下有效
+  const ports = (ARGO_TOKEN || ARGO_QUICK || ARGO_DOMAIN) ? PUBLIC_PORTS : [443];
 
   const nodes = [];
   for (const host of hosts) {
-    for (const port of PUBLIC_PORTS) {
+    for (const port of ports) {
       for (const proto of PROTOCOLS) {
         nodes.push({
           proto: proto.id,
