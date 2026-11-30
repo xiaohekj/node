@@ -16,6 +16,7 @@ RUN apk add --no-cache \
       bash \
       ca-certificates \
       curl \
+      gcompat \
       nodejs \
       npm \
       tzdata \
