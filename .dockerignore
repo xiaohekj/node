@@ -1,0 +1,14 @@
+# 构建上下文瘦身：这些内容不会进入镜像，但会拖慢构建、并可能把本地状态送到 Docker 守护进程
+.git
+.gitignore
+.github
+node_modules
+data
+data/
+.tmp*
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

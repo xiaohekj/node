@@ -1,0 +1,135 @@
+name: docker
+
+# 只在 Actions 页面手动触发：push / tag / PR / 定时都不会自动构建或推送
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '镜像版本标签，例如 v1.0.0（留空则只推 sha-<短哈希>）'
+        required: false
+        default: ''
+      latest:
+        description: '同时推送 latest 标签'
+        type: boolean
+        default: true
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: 构建并推送多架构镜像
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 计算小写镜像名
+        id: img
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: 安装 QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: 安装 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 生成镜像标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.img.outputs.name }}
+          tags: |
+            type=sha,format=short
+            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
+            type=raw,value=latest,enable=${{ github.event.inputs.latest == 'true' }}
+          labels: |
+            org.opencontainers.image.title=subdock
+            org.opencontainers.image.description=Minimal subscription service for Clash / V2RayN / sing-box
+            org.opencontainers.image.licenses=MIT
+
+      - name: 构建并推送（amd64 + arm64）
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  smoke:
+    name: 冒烟测试（amd64）
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 启动容器
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}@${{ needs.build.outputs.digest }}"
+          echo "使用镜像 $IMAGE"
+          docker run -d --name subdock -p 3000:3000 \
+            -e ADMIN_PASSWORD=smoke-test-password \
+            -e PUBLIC_BASE_URL=http://127.0.0.1:3000 \
+            "$IMAGE"
+
+      - name: 等待健康检查
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/healthz > /tmp/health.json; then
+              cat /tmp/health.json
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "服务未在 60 秒内就绪"
+          docker logs subdock
+          exit 1
+
+      - name: 校验路由行为
+        run: |
+          set -e
+          code_root=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/)
+          code_sub=$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:3000/sub/does-not-exist?target=clash')
+          code_api=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/nodes)
+          echo "GET / => $code_root"
+          echo "GET /sub/<invalid> => $code_sub"
+          echo "GET /api/nodes => $code_api"
+          test "$code_root" = "200"
+          test "$code_sub" = "404"
+          test "$code_api" = "401"
+
+      - name: 输出容器日志
+        if: always()
+        run: docker logs subdock || true
+
+      - name: 清理
+        if: always()
+        run: docker rm -f subdock || true
