@@ -15,10 +15,10 @@
 |---|---|
 | 协议 | VLESS-WS / VMess-WS / Trojan-WS |
 | 端口 | 443、2053（都是 Cloudflare 支持的 HTTPS 端口） |
-| 节点数 | 3 × 2 = **6 个** |
+| 节点数 | 3 × 2 = **6 个**；配了隧道再加 3 个「优选入口」节点，共 **9 个** |
 | 路径 | `/vless`、`/vmess`、`/trojan`（写死） |
 | 认证 | vless/vmess 用同一个 UUID；trojan 用派生口令 |
-| 订阅 | `https://<域名>/sub/<token>` |
+| 订阅 | `https://<域名>/sub/<token>`（路径与令牌都可配，见第 4 节） |
 | 后台 | 无 |
 
 同一套参数，三种协议——某个协议被 QoS 限速时可以直接换另一个。
@@ -61,10 +61,20 @@ https://<你的域名>/sub/<SUB_TOKEN>
 
 | 客户端 | 判定关键字 | 返回 |
 |---|---|---|
-| Clash Verge / mihomo / Stash | `clash` `mihomo` `stash` `verge` | Clash YAML（6 节点 + 代理组 + 规则 + DNS） |
+| Clash Verge / mihomo / Stash | `clash` `mihomo` `stash` `verge` | Clash YAML（6～9 节点 + 代理组 + 规则 + DNS） |
 | sing-box 系（SFI / SFM / SFA） | `sing-box` `singbox` `sagernet` `sfa/sfi/sfm` | sing-box JSON |
-| v2rayN / v2rayNG / Shadowrocket / 其他 | 以上都不匹配 | Base64 分享链接（6 条） |
+| v2rayN / v2rayNG / Shadowrocket / 其他 | 以上都不匹配 | Base64 分享链接 |
 | 手动指定 | `?target=clash\|v2rayn\|singbox` | 强制某一种格式 |
+
+订阅地址由 `SUB_PATH` + `SUB_TOKEN` 组合而成：
+
+| `SUB_PATH` | `SUB_TOKEN` | 实际地址 |
+|---|---|---|
+| `/sub`（默认） | 留空 → 自动派生 12 位 | `https://域名/sub/AbCdEf123456` |
+| `/s` 或任意 | 自定义，如 `mysecret` | `https://域名/s/mysecret` |
+| `/sub` | `none` | `https://域名/sub` |
+
+令牌是唯一的访问控制。设成 `none` 后**任何人都能拿到完整订阅**（里面含 UUID 和全部节点参数），只适合域名本身不公开、纯自用的场景。
 
 ## 4. 环境变量
 
@@ -82,7 +92,9 @@ https://<你的域名>/sub/<SUB_TOKEN>
 | `NODE_NAME` | `subdock` | 节点名前缀，显示为 `subdock-vless-443` |
 | `PUBLIC_HOST` | 空 | 覆盖节点域名；留空则用 `ARGO_DOMAIN`，再空则跟随请求 Host |
 | `IP_STRATEGY` | `prefer_ipv4` | 出站解析策略，避免 IPv6 拨号超时 |
-| `SUB_TOKEN` | 派生 | 自定义订阅令牌 |
+| `SUB_PATH` | `/sub` | 订阅路径前缀，可改成 `/s`、`/abc`（缺前导斜杠会自动补） |
+| `SUB_TOKEN` | 派生 12 位 | 自定义令牌；填 `none` 关闭校验，直接用 `SUB_PATH` |
+| `CF_HOSTS` | `saas.sin.fan` | 「优选入口」用的 CF 前置域名，逗号分隔；填 `none` 关闭 |
 | `SEED` | 空 | 没有 `ARGO_TOKEN` 时的兜底种子；都没有则每次启动随机 |
 | `DISABLE_TUNNEL` | `0` | 置 1 关闭"无隧道时自动开临时隧道" |
 | `DISABLE_SINGBOX` | `0` | 仅调试：跳过内核 |
@@ -164,11 +176,14 @@ Zero Trust → Networks → **Tunnels** → Create a tunnel → 选 **Cloudflare
 |---|---|
 | `node --check index.js` | 通过 |
 | `node index.js --print-config` | 3 个入站（3001/3002/3003），用户字段正确 |
-| 冒烟测试（26 项断言） | **26 通过 / 0 失败** |
+| 冒烟测试 · 节点与分流（26 项断言） | **26 通过 / 0 失败** |
+| 冒烟测试 · 订阅路径与优选入口（22 项断言） | **22 通过 / 0 失败** |
 | `bash -n argosbx.sh` | 通过 |
 | 工作流 YAML | 通过，仅 `workflow_dispatch`，标签 `latest` + 可选版本 |
 
-冒烟覆盖：6 节点数量与协议分布、两个端口、`ed=2048` 编码、VMess JSON 字段、Clash 6 个 proxy 与 `max-early-data`、sing-box 6 个出站、`/vless`→3001 / `/vmess`→3002 / `/trojan`→3003 的 WS 分流、未知路径拒绝、错误令牌 404、SIGTERM 退出。
+第一轮覆盖：6 节点数量与协议分布、两个端口、`ed=2048` 编码、VMess JSON 字段、Clash 6 个 proxy 与 `max-early-data`、sing-box 6 个出站、`/vless`→3001 / `/vmess`→3002 / `/trojan`→3003 的 WS 分流、未知路径拒绝、错误令牌 404、SIGTERM 退出。
+
+第二轮覆盖：默认 `/sub` + 12 位派生令牌、自定义 `SUB_PATH=/s` + 自定义令牌、`SUB_TOKEN=none` 时的纯 `/sub`、旧路径失效、`CF_HOSTS=none` 关闭优选入口、`CF_HOSTS=a,b` 生成 6 个优选节点、优选节点的 `server/sni/Host` 组合正确（`server=saas.sin.fan`、`sni/host=隧道域名`、端口固定 443）、`SUB_PATH` 缺斜杠自动补全。
 
 **未验证**
 

@@ -36,8 +36,6 @@ const PUBLIC_PORTS = [443, 2053];
 const EARLY_DATA = 2048;
 const EARLY_HEADER = 'Sec-WebSocket-Protocol';
 
-const SUB_PATH = '/sub';
-
 // ---------------------------------------------------------------- 运行参数
 
 const PORT = Number(process.env.PORT || 3000);
@@ -59,6 +57,19 @@ const PUBLIC_HOST = String(process.env.PUBLIC_HOST || ARGO_DOMAIN || '')
   .trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
 // 容器一般只有 IPv4，双栈域名若先试 IPv6 会等 5 秒超时
 const IP_STRATEGY = String(process.env.IP_STRATEGY || 'prefer_ipv4').trim();
+
+// 订阅路径前缀：默认 /sub，可用 SUB_PATH 改成 /s、/abc 等
+const SUB_PATH = (String(process.env.SUB_PATH || '/sub').trim().replace(/\/+$/, '') || '/sub').replace(/^(?!\/)/, '/');
+
+// 优选入口：客户端连这些 CF 前置域名，SNI/Host 仍是自己的隧道域名
+// 默认写死一个，域名失效或不想用时设 CF_HOSTS=none 关闭，也可逗号分隔换一批
+const DEFAULT_CF_HOSTS = 'saas.sin.fan';
+const CF_HOSTS = (() => {
+  const raw = process.env.CF_HOSTS === undefined ? DEFAULT_CF_HOSTS : String(process.env.CF_HOSTS);
+  const text = raw.trim().toLowerCase();
+  if (!text || ['none', 'off', '0', 'false'].includes(text)) return [];
+  return text.split(',').map((s) => s.trim()).filter(Boolean);
+})();
 
 const nowIso = () => new Date().toISOString();
 const log = (...a) => console.log(nowIso(), ...a);
@@ -91,7 +102,15 @@ function deriveUuid(label) {
 
 const UUID = String(process.env.UUID || '').trim() || deriveUuid('vless-uuid');
 const TROJAN_PASSWORD = deriveToken('trojan-password', 24);
-const SUB_TOKEN = String(process.env.SUB_TOKEN || '').trim() || deriveToken('sub-token', 24);
+// 订阅令牌：默认派生（24 位）。设 SUB_TOKEN=none 可关闭，变成纯 /sub
+const RAW_SUB_TOKEN = String(process.env.SUB_TOKEN === undefined ? '' : process.env.SUB_TOKEN).trim();
+const subTokenDisabled = ['none', 'off', '0', 'false', '-'].includes(RAW_SUB_TOKEN.toLowerCase());
+const SUB_TOKEN = subTokenDisabled ? '' : (RAW_SUB_TOKEN || deriveToken('sub-token', 12));
+
+/** 订阅地址的路径部分：有令牌时 /sub/xxx，关闭令牌时就是 /sub */
+function subscriptionPath() {
+  return SUB_TOKEN ? `${SUB_PATH}/${SUB_TOKEN}` : SUB_PATH;
+}
 
 // 隧道域名：固定隧道用 ARGO_DOMAIN；临时隧道启动后解析
 let tunnelDomain = ARGO_DOMAIN;
@@ -163,6 +182,26 @@ function buildNodes(hostHeader) {
         });
       }
     }
+  }
+
+  // 优选入口：只在有隧道域名时生成（否则 CF 前置域名无法回源到你的服务）
+  if (CF_HOSTS.length && ARGO_DOMAIN) {
+    CF_HOSTS.forEach((cfHost, idx) => {
+      const tag = idx === 0 ? 'cf' : `cf${idx + 1}`;
+      for (const proto of PROTOCOLS) {
+        nodes.push({
+          proto: proto.id,
+          name: `${NODE_NAME}-${tag}-${proto.id}`,
+          server: cfHost,          // 连这个域名（走 CF 边缘）
+          port: 443,
+          sni: ARGO_DOMAIN,        // 但 TLS 的 SNI 必须是自己的隧道域名
+          hostHeader: ARGO_DOMAIN,
+          wsPath: proto.wsPath,
+          uuid: UUID,
+          password: TROJAN_PASSWORD,
+        });
+      }
+    });
   }
   return nodes;
 }
@@ -452,11 +491,11 @@ const server = http.createServer((req, res) => {
       return send(res, 200, [
         'subdock is running',
         '',
-        `subscription path: ${SUB_PATH}/<token>`,
+        `subscription path: ${SUB_TOKEN ? `${SUB_PATH}/<token>` : SUB_PATH}`,
         'one URL for Clash / sing-box / v2rayN / Shadowrocket',
       ].join('\n'), { 'Content-Type': 'text/plain; charset=utf-8' });
     }
-    if (p === `${SUB_PATH}/${SUB_TOKEN}`) {
+    if (p === subscriptionPath()) {
       const r = renderSubscription(req, url);
       if (r.status !== 200) return json(res, r.status, { error: r.error });
       return send(res, 200, r.body, {
@@ -544,15 +583,16 @@ function main() {
     warn('====================================================');
   }
 
-  log(`节点参数：uuid=${UUID.slice(0, 8)}… pass=${TROJAN_PASSWORD.slice(0, 6)}… sub=${SUB_PATH}/${SUB_TOKEN.slice(0, 6)}…`);
-  log(`节点数：${PROTOCOLS.length} 协议 × ${PUBLIC_PORTS.length} 端口 = ${PROTOCOLS.length * PUBLIC_PORTS.length}；入口域名：${PUBLIC_HOST || ARGO_DOMAIN || '跟随请求 Host'}`);
+  log(`节点参数：uuid=${UUID.slice(0, 8)}… pass=${TROJAN_PASSWORD.slice(0, 6)}… sub=${SUB_TOKEN ? `${SUB_PATH}/${SUB_TOKEN.slice(0, 4)}…` : `${SUB_PATH}（无令牌）`}`);
+  log(`入口域名：${PUBLIC_HOST || ARGO_DOMAIN || '跟随请求 Host'}；优选入口：${CF_HOSTS.length ? CF_HOSTS.join(',') : '关闭'}`);
+  if (CF_HOSTS.length && !ARGO_DOMAIN) log('未设置 ARGO_DOMAIN，已跳过优选入口节点（CF 前置域名无法回源）');
 
   startSingbox();
   startCloudflared();
 
   server.listen(PORT, HOST, () => {
     log(`subdock ${VERSION} 已启动：http://${HOST}:${PORT}`);
-    log(`订阅地址：https://${PUBLIC_HOST || ARGO_DOMAIN || '<your-domain>'}${SUB_PATH}/${SUB_TOKEN}`);
+    log(`订阅地址：https://${PUBLIC_HOST || ARGO_DOMAIN || '<your-domain>'}${subscriptionPath()}`);
   });
 }
 
