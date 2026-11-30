@@ -66,6 +66,8 @@ function deriveUuid() {
 
 const UUID = String(process.env.UUID || '').trim() || deriveUuid();
 const SUB_TOKEN = String(process.env.SUB_TOKEN || '').trim() || deriveToken('sub-token', 24);
+// 容器通常只有 IPv4，双栈域名若先试 IPv6 会等超时（5s+），这里默认优先 IPv4
+const IP_STRATEGY = String(process.env.IP_STRATEGY || 'prefer_ipv4').trim();
 
 // 隧道域名：固定隧道用 ARGO_DOMAIN；临时隧道启动后解析
 let tunnelDomain = ARGO_DOMAIN;
@@ -88,7 +90,7 @@ function buildSingboxConfig() {
         early_data_header_name: 'Sec-WebSocket-Protocol',
       },
     }],
-    outbounds: [{ type: 'direct', tag: 'direct' }],
+    outbounds: [{ type: 'direct', tag: 'direct', domain_strategy: IP_STRATEGY }],
   };
 }
 

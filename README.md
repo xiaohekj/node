@@ -74,6 +74,7 @@ https://<你的域名>/sub/<SUB_TOKEN>
 | `ARGO_TOKEN` | 空 | Cloudflare 固定隧道 token |
 | `ARGO_DOMAIN` | 空 | 固定隧道绑定的域名（填了会额外生成一条隧道节点） |
 | `ARGO_QUICK` | `0` | 置 1 启用临时隧道（域名每次重启变化，仅调试） |
+| `IP_STRATEGY` | `prefer_ipv4` | 出站解析策略。容器通常没有 IPv6，双栈域名若先试 IPv6 会等 5 秒超时 |
 | `FORCE_TLS` | `true` | 节点是否标记 TLS（边缘终止 TLS 时必须为 true） |
 | `DISABLE_SINGBOX` | `0` | 仅本地调试：跳过内核启动 |
 
@@ -132,6 +133,17 @@ docker run -d --name subdock -p 3000:3000 \
 | Hysteria2 / TUIC | 公网 UDP | ❌ 同上 |
 
 所以本项目只实现 `VLESS-WS`。想要 Reality / Hysteria2，需要一台有公网 IP 的 VPS 直接跑，成本比买负载均衡器低得多。
+
+### 实测：直连 vs 隧道（同实例、同客户端、fast.com）
+
+| 入口 | 速度 | 延迟 | 说明 |
+|---|---|---|---|
+| 直连 Northflank 域名（443 / HTTP 代理） | **70 Kbps** | 310 ms | 数据面经过 PaaS 的 HTTP 反向代理，长连接被拖垮 |
+| Cloudflare 隧道（`ARGO_QUICK=1`） | **12 Mbps** | 187 ms | 数据面走 CF 边缘，绕开 PaaS 代理，快约 **170 倍** |
+
+结论：**在这类 PaaS 上必须走隧道**，否则只能"连得上"，不能"能用"。
+
+另外，容器普遍没有 IPv6。若日志里出现大量 `dial TCP [2606:...]:443: 无法分配请求地址`，说明在反复等 IPv6 超时（每次 5 秒），把 `IP_STRATEGY` 设为 `prefer_ipv4` 即可消除。
 
 ## 7. 与参考项目的关系
 
