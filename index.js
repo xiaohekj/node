@@ -56,7 +56,6 @@ const LOCAL_CONFIG = {
   SUB_PATH: '/sub',      // 订阅路径，可改成 /s
   SUB_TOKEN: '',         // 留空 = 派生 12 位；none = 关闭校验
   CF_HOSTS: 'saas.sin.fan',  // 优选入口；none 关闭
-  IP_STRATEGY: 'prefer_ipv4',
   PORT: '3000',
 };
 
@@ -89,9 +88,6 @@ const ARGO_QUICK = !DISABLE_TUNNEL && (isOn(cfg('ARGO_QUICK')) || (!ARGO_TOKEN &
 const NODE_NAME = cfg('NODE_NAME', 'subdock').slice(0, 24) || 'subdock';
 const PUBLIC_HOST = (cfg('PUBLIC_HOST') || ARGO_DOMAIN)
   .toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
-// 容器一般只有 IPv4，双栈域名若先试 IPv6 会等 5 秒超时
-const IP_STRATEGY = cfg('IP_STRATEGY', 'prefer_ipv4');
-
 // 订阅路径前缀：默认 /sub，可改成 /s、/abc
 const SUB_PATH = (cfg('SUB_PATH', '/sub').replace(/\/+$/, '') || '/sub').replace(/^(?!\/)/, '/');
 
@@ -104,8 +100,10 @@ const CF_HOSTS = (() => {
 })();
 
 const nowIso = () => new Date().toISOString();
-const log = (...a) => console.log(nowIso(), ...a);
-const warn = (...a) => console.error(nowIso(), ...a);
+// 同步写 fd：console.log 写管道是异步的，process.exit() 会丢掉未刷出的内容，
+// 容器崩溃时就会「一行日志都没有」，排障时非常致命
+const log = (...a) => { try { fs.writeSync(1, `${nowIso()} ${a.join(' ')}\n`); } catch (_) { /* ignore */ } };
+const warn = (...a) => { try { fs.writeSync(2, `${nowIso()} ${a.join(' ')}\n`); } catch (_) { /* ignore */ } };
 
 // ---------------------------------------------------------------- 参数推导
 
@@ -168,13 +166,17 @@ function buildInbound(proto) {
   return common;
 }
 
-function buildSingboxConfig() {
+function buildSingboxConfig(protos = activeProtocols) {
   return {
     log: { level: 'warn', timestamp: true },
-    inbounds: PROTOCOLS.map(buildInbound),
-    outbounds: [{ type: 'direct', tag: 'direct', domain_strategy: IP_STRATEGY }],
+    inbounds: protos.map(buildInbound),
+    // 注意：不要加 domain_strategy —— 它在 1.12 弃用、1.14.0 已移除，写了会导致 check 失败
+    outbounds: [{ type: 'direct', tag: 'direct' }],
   };
 }
+
+/** 实际启用的协议；某个协议的入站校验不过时会自动降级 */
+let activeProtocols = PROTOCOLS;
 
 // ---------------------------------------------------------------- 节点生成
 
@@ -206,7 +208,7 @@ function buildNodes(hostHeader) {
     const isTunnelHost = (host === ARGO_DOMAIN && !!ARGO_DOMAIN) || (host === tunnelDomain && !!tunnelDomain);
     const ports = isTunnelHost ? PUBLIC_PORTS : [443];
     for (const port of ports) {
-      for (const proto of PROTOCOLS) {
+      for (const proto of activeProtocols) {
         nodes.push({
           proto: proto.id,
           name: `${NODE_NAME}-${proto.id}-${port}`,
@@ -226,7 +228,7 @@ function buildNodes(hostHeader) {
   if (CF_HOSTS.length && ARGO_DOMAIN) {
     CF_HOSTS.forEach((cfHost, idx) => {
       const tag = idx === 0 ? 'cf' : `cf${idx + 1}`;
-      for (const proto of PROTOCOLS) {
+      for (const proto of activeProtocols) {
         nodes.push({
           proto: proto.id,
           name: `${NODE_NAME}-${tag}-${proto.id}`,
@@ -419,19 +421,42 @@ function startSingbox() {
     log('DISABLE_SINGBOX=1，跳过 sing-box 启动');
     return;
   }
-  const cfgPath = path.join(RUN_DIR, 'sing-box.json');
-  fs.writeFileSync(cfgPath, JSON.stringify(buildSingboxConfig(), null, 2));
+  const checkConfig = (protos) => {
+    const p = path.join(RUN_DIR, 'sing-box.json');
+    const cfg = buildSingboxConfig(protos);
+    fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+    const r = spawnSync(SINGBOX_BIN, ['check', '-c', p], { encoding: 'utf8', timeout: 15000 });
+    return {
+      ok: !r.error && r.status === 0,
+      path: p,
+      cfg,
+      out: String((r.stderr || '') + (r.stdout || '')).trim(),
+      err: r.error,
+    };
+  };
 
-  const check = spawnSync(SINGBOX_BIN, ['check', '-c', cfgPath], { encoding: 'utf8' });
-  if (check.error) {
-    warn(`无法执行 sing-box check：${check.error.message}`);
-  } else if (check.status !== 0) {
-    warn('sing-box 配置校验失败，进程退出：');
-    warn(check.stderr || check.stdout || '(无输出)');
-    process.exit(1);
-  } else {
-    log('sing-box 配置校验通过');
+  let res = checkConfig(activeProtocols);
+  if (!res.ok) {
+    warn(`sing-box 配置校验失败（协议：${activeProtocols.map((p) => p.id).join(',')}）`);
+    if (res.err) warn(`  执行错误：${res.err.message}`);
+    if (res.out) warn(res.out);
+    // 多协议里某个入站不被当前内核接受时，降级为仅 VLESS，避免整容器起不来
+    const fallback = PROTOCOLS.filter((p) => p.id === 'vless');
+    if (activeProtocols.length > 1 && fallback.length) {
+      warn('回退为仅 VLESS 继续启动（vmess / trojan 暂时不可用，订阅里也不会出现）');
+      activeProtocols = fallback;
+      res = checkConfig(activeProtocols);
+    }
+    if (!res.ok) {
+      warn('降级后仍校验失败，进程退出');
+      if (res.out) warn(res.out);
+      warn(`配置位于 ${res.path}，前 800 字符：`);
+      warn(JSON.stringify(res.cfg).slice(0, 800));
+      process.exit(1);
+    }
   }
+  const cfgPath = res.path;
+  log(`sing-box 配置校验通过（${activeProtocols.map((p) => p.id).join(' / ')}）`);
 
   singboxProc = spawn(SINGBOX_BIN, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
   singboxProc.stdout.on('data', (d) => process.stdout.write(`[sing-box] ${d}`));
@@ -443,7 +468,7 @@ function startSingbox() {
     warn(`sing-box 退出（code=${code} signal=${signal}），3 秒后重启`);
     restartTimer = setTimeout(startSingbox, 3000);
   });
-  log(`sing-box 已启动：${PROTOCOLS.map((p) => `${p.wsPath}→127.0.0.1:${p.port}`).join(' ')}`);
+  log(`sing-box 已启动：${activeProtocols.map((p) => `${p.wsPath}→127.0.0.1:${p.port}`).join(' ')}`);
 }
 
 function startCloudflared() {
@@ -559,7 +584,7 @@ const server = http.createServer((req, res) => {
 // WebSocket 升级：按 path 转发到对应协议的 sing-box 入站
 function inboundPortFor(url) {
   const clean = String(url || '').split('?')[0];
-  const hit = PROTOCOLS.find((p) => clean.startsWith(p.wsPath));
+  const hit = activeProtocols.find((p) => clean.startsWith(p.wsPath));
   return hit ? hit.port : null;
 }
 
