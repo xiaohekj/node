@@ -273,7 +273,6 @@ CF_HOSTS: 'saas.sin.fan,cf.example.com:2053#移动,cf2.example.com:2083#联通',
 |---|---|
 | `index.js` | 全部逻辑与配置 |
 | `Dockerfile` | 镜像定义（含 sing-box 与 cloudflared） |
-| `.github/workflows/docker.yml` | 手动触发的构建流程 |
-| `.gitattributes` | 固定换行符，防止 Dockerfile 被 CRLF 破坏 |
+| `.github/workflows/docker.yml` | 手动触发的构建流程（网页上传不支持文件夹，需手动创建） |
 
 无 npm 依赖，构建时不执行 `npm install`。
