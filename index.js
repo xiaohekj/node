@@ -43,11 +43,18 @@ const CONFIG = {
   PUBLIC_PORTS: '443,2053',
 
   // 优选入口：客户端连这些 CF 前置域名，SNI/Host 仍是自己的隧道域名
-  // 留空 = 关闭；多个用逗号分隔，例如 'saas.sin.fan,cf.example.com'
+  // 格式：域名 / 域名:端口 / 域名:端口#备注，多个用逗号分隔；留空 = 关闭
+  // 例：'saas.sin.fan,cf.example.com:2053#移动'
   CF_HOSTS: '',
 
   // 强制指定节点域名。留空 = 自动用隧道域名（一般不用填）
   PUBLIC_HOST: '',
+
+  // 隧道连接参数。协议留空 = 跟随 cloudflared 默认（QUIC）
+  // 部分容器网络对 UDP 限速，可改成 'http2' 走 TCP
+  TUNNEL_PROTOCOL: '',
+  // 边缘 IP 版本：'4' / '6' / 'auto'。容器 IPv6 常常残缺，默认锁 4
+  TUNNEL_IP_VERSION: '4',
 };
 
 // ==================================================================
@@ -84,8 +91,35 @@ const PUBLIC_PORTS = pick('PUBLIC_PORTS', CONFIG.PUBLIC_PORTS)
   .split(',').map((s) => Number(s.trim())).filter((n) => n > 0 && n < 65536);
 const PUBLIC_HOST = pick('PUBLIC_HOST', CONFIG.PUBLIC_HOST)
   .toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
-const CF_HOSTS = pick('CF_HOSTS', CONFIG.CF_HOSTS)
-  .toLowerCase().split(',').map((s) => s.trim()).filter((h) => h && !['none', 'off', '0', 'false'].includes(h));
+const TUNNEL_PROTOCOL = pick('TUNNEL_PROTOCOL', CONFIG.TUNNEL_PROTOCOL).toLowerCase();
+const TUNNEL_IP_VERSION = pick('TUNNEL_IP_VERSION', CONFIG.TUNNEL_IP_VERSION).toLowerCase();
+
+// 优选入口：支持 域名 / 域名:端口 / 域名:端口#备注
+const CF_HOSTS = (() => {
+  const names = new Set();
+  return pick('CF_HOSTS', CONFIG.CF_HOSTS)
+    .split(',').map((s) => s.trim()).filter(Boolean)
+    .filter((s) => !['none', 'off', '0', 'false'].includes(s.toLowerCase()))
+    .map((raw, i) => {
+      let item = raw;
+      let label = '';
+      const hash = item.indexOf('#');
+      if (hash > 0) { label = item.slice(hash + 1).trim(); item = item.slice(0, hash).trim(); }
+      let host = item;
+      let port = 443;
+      const m = /^([^:]+):(\d+)$/.exec(item);
+      if (m) { host = m[1]; port = Number(m[2]); }
+      host = host.toLowerCase();
+      if (!host || !(port > 0 && port < 65536)) return null;
+      // 名称必须全局唯一：Clash 会吞掉重名节点，sing-box 遇到重复 tag 直接拒绝启动
+      let name = label || `${NODE_NAME}-cf${i + 1}-${port}`;
+      let n = 2;
+      while (names.has(name)) { name = `${label || `${NODE_NAME}-cf${i + 1}`}-${port}-${n}`; n += 1; }
+      names.add(name);
+      return { host, port, name };
+    })
+    .filter(Boolean);
+})();
 
 const nowIso = () => new Date().toISOString();
 // 同步写 fd：崩溃时日志不会被缓冲吞掉
@@ -163,18 +197,17 @@ function buildNodes(reqHost) {
   }));
 
   // 优选入口：server 换成 CF 前置域名，SNI/Host 仍是自己的域名（CF 按 SNI 回源）
-  // 名称必须唯一：Clash 会吞掉重名节点，sing-box 遇到重复 tag 直接拒绝启动
-  CF_HOSTS.forEach((cf, i) => {
+  for (const cf of CF_HOSTS) {
     nodes.push({
-      name: `${NODE_NAME}-cf${i + 1}-443`,
-      server: cf,
-      port: 443,
+      name: cf.name,
+      server: cf.host,
+      port: cf.port,
       sni: host,
       hostHeader: host,
       wsPath: WS_PATH,
       uuid: UUID,
     });
-  });
+  }
   return nodes;
 }
 
@@ -378,7 +411,8 @@ function startSingbox() {
   singboxProc = spawn(SINGBOX_BIN, ['run', '-c', cfgPath], {
     stdio: ['ignore', 'pipe', 'pipe'],
     // 256MB 小内存：限制 Go 运行时堆，避免和 Node 抢内存被 OOM Killer 杀掉
-    env: { ...process.env, GOMEMLIMIT: '160MiB', GOGC: '50' },
+    // 上限总和压在 200MiB 以内，容器只有 256MB
+    env: { ...process.env, GOMEMLIMIT: '96MiB', GOGC: '50' },
   });
   singboxProc.stdout.on('data', (d) => process.stdout.write(`[sing-box] ${d}`));
   singboxProc.stderr.on('data', (d) => process.stderr.write(`[sing-box] ${d}`));
@@ -402,14 +436,19 @@ function startCloudflared() {
   }
   // 数据面直连 sing-box：不再经过 Node
   const target = `http://127.0.0.1:${SINGBOX_PORT}`;
+  // 容器网络常对 UDP 限速、IPv6 残缺，这两个参数可按需覆盖
+  const extra = [];
+  if (['auto', 'http2', 'quic'].includes(TUNNEL_PROTOCOL)) extra.push('--protocol', TUNNEL_PROTOCOL);
+  if (['4', '6', 'auto'].includes(TUNNEL_IP_VERSION)) extra.push('--edge-ip-version', TUNNEL_IP_VERSION);
+
   const args = ARGO_TOKEN
-    ? ['tunnel', '--no-autoupdate', 'run', '--token', ARGO_TOKEN]
-    : ['tunnel', '--no-autoupdate', '--url', target];
+    ? ['tunnel', '--no-autoupdate', ...extra, 'run', '--token', ARGO_TOKEN]
+    : ['tunnel', '--no-autoupdate', ...extra, '--url', target];
 
   const startedAt = Date.now();
   cloudflaredProc = spawn(CLOUDFLARED_BIN, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, GOMEMLIMIT: '64MiB', GOGC: '50' },
+    env: { ...process.env, GOMEMLIMIT: '40MiB', GOGC: '50' },
   });
   cloudflaredProc.stdout.on('data', (d) => process.stdout.write(`[cloudflared] ${d}`));
   cloudflaredProc.stderr.on('data', (d) => {
@@ -484,12 +523,8 @@ const server = http.createServer((req, res) => {
   }
 
   if (p === '/') {
-    return send(res, 200, [
-      'subdock is running',
-      '',
-      `subscription: ${SUB_TOKEN ? `${SUB_PATH}/<token>` : SUB_PATH}`,
-      'one URL for Clash / sing-box / v2rayN / Shadowrocket',
-    ].join('\n'));
+    // 公网根路径会同时被平台巡检和扫描器访问，这里不放任何服务特征
+    return send(res, 200, 'ok\n');
   }
 
   if (p === subscriptionPath()) {
@@ -558,7 +593,7 @@ function main() {
   log(`参数：uuid=${UUID.slice(0, 8)}… path=${WS_PATH} sub=${subscriptionPath()}`);
   log(`入口：${ARGO_TOKEN ? `固定隧道 ${ARGO_DOMAIN || '(缺 ARGO_DOMAIN)'}` : '临时隧道'}`);
   if (PUBLIC_HOST) log(`节点域名：${PUBLIC_HOST}（PUBLIC_HOST 指定）`);
-  if (CF_HOSTS.length) log(`优选入口：${CF_HOSTS.join(', ')}`);
+  if (CF_HOSTS.length) log(`优选入口：${CF_HOSTS.map((c) => `${c.host}:${c.port}`).join(', ')}`);
   else log('优选入口：关闭（CF_HOSTS 为空）');
   if (ARGO_TOKEN && !ARGO_DOMAIN) {
     warn('已填 ARGO_TOKEN 但没填 ARGO_DOMAIN：节点地址无法生成，订阅会返回 503');

@@ -232,8 +232,18 @@ SUB_TOKEN: 'mysecret',
 | `SUB_TOKEN` | 空 | 空 = 不校验；填了就要带令牌 |
 | `NODE_NAME` | `subdock` | 节点名前缀 |
 | `PUBLIC_PORTS` | `443,2053` | 客户端连接端口，逗号分隔 |
-| `CF_HOSTS` | 空 | 优选入口域名，逗号分隔；空 = 关闭 |
+| `CF_HOSTS` | 空 | 优选入口，格式 `域名` / `域名:端口` / `域名:端口#备注`，逗号分隔；空 = 关闭 |
 | `PUBLIC_HOST` | 空 | 强制节点域名；空 = 自动用隧道域名 |
+| `TUNNEL_PROTOCOL` | 空 | 隧道协议：空 = cloudflared 默认（QUIC）；可填 `http2` / `quic` / `auto` |
+| `TUNNEL_IP_VERSION` | `4` | 连 CF 边缘用 IPv4；容器 IPv6 残缺时不要改成 6 |
+
+优选入口示例：
+
+```js
+CF_HOSTS: 'saas.sin.fan,cf.example.com:2053#移动,cf2.example.com:2083#联通',
+```
+
+节点名默认是 `subdock-cf1-443`，带备注时直接用备注作节点名。
 
 **每个字段都支持两种改法**：改上面的 `CONFIG`，或加同名环境变量（环境变量优先，改完重启服务即生效，不用重新构建）。
 

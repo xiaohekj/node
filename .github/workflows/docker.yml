@@ -57,8 +57,8 @@ jobs:
             type=raw,value=latest,enable=${{ github.event.inputs.latest == 'true' }}
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
           labels: |
-            org.opencontainers.image.title=subdock
-            org.opencontainers.image.description=Minimal subscription service for Clash / V2RayN / sing-box
+            org.opencontainers.image.title=web
+            org.opencontainers.image.description=web service
             org.opencontainers.image.licenses=MIT
 
       - name: 构建并推送（amd64 + arm64）
@@ -71,7 +71,9 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          provenance: true
+          # 关掉 attestation：部分平台的镜像导入器解析多架构 manifest 会失败
+          provenance: false
+          sbom: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

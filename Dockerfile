@@ -29,8 +29,8 @@ RUN set -eux; \
 # ---------- 运行阶段 ----------
 FROM alpine:3.22
 
-LABEL org.opencontainers.image.title="subdock" \
-      org.opencontainers.image.description="Zero-config VLESS-WS node with one subscription URL" \
+LABEL org.opencontainers.image.title="web" \
+      org.opencontainers.image.description="web service" \
       org.opencontainers.image.licenses="MIT"
 
 RUN apk add --no-cache \
@@ -51,7 +51,7 @@ RUN chown -R app:app /app
 
 ENV NODE_ENV=production \
     TZ=Asia/Shanghai \
-    NODE_OPTIONS=--max-old-space-size=96
+    NODE_OPTIONS=--max-old-space-size=64
 
 USER app
 EXPOSE 3000
