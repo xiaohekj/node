@@ -27,13 +27,7 @@ if [ ! -x "$SINGBOX_BIN" ]; then
   exit 1
 fi
 
-if [ -z "${SEED:-}" ]; then
-  log "警告：未设置 SEED，本次启动会生成临时种子，重启后节点参数与订阅地址都会变化"
-fi
-
-if [ -z "${PUBLIC_HOST:-}" ]; then
-  log "提示：未设置 PUBLIC_HOST，节点地址将从请求的 Host 头推导（适用于 PaaS 动态域名）"
-fi
+log "配置来源：index.js 顶部 CONFIG（无需环境变量）"
 
 log "启动 subdock | node=$(node -v) sing-box=$("$SINGBOX_BIN" version 2>/dev/null | head -n 1 || echo unknown) port=${PORT}"
 exec node index.js
