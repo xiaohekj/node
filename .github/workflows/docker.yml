@@ -30,11 +30,11 @@ jobs:
     steps:
       - name: 校验输入
         run: |
-          if [ "${{ github.event.inputs.latest }}" != "true" ] && [ -z "${{ github.event.inputs.tag }}" ]; then
-            echo "::error::必须勾选 latest 或填写 tag，否则镜像没有任何标签"
-            exit 1
-          fi
+          # tag 留空时下面会自动生成日期版本号，所以这里只做提示，不再中断
           echo "tag=${{ github.event.inputs.tag }} latest=${{ github.event.inputs.latest }}"
+          if [ -z "${{ github.event.inputs.tag }}" ]; then
+            echo "未填 tag，本次将自动使用 v日期-时间 作为版本号"
+          fi
 
       - name: 检出代码
         uses: actions/checkout@v4
@@ -64,6 +64,7 @@ jobs:
           tags: |
             type=raw,value=latest,enable=${{ github.event.inputs.latest == 'true' }}
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
+            type=raw,value=v{{date 'YYYYMMDD-HHmm'}},enable=${{ github.event.inputs.tag == '' }}
           labels: |
             org.opencontainers.image.title=web
             org.opencontainers.image.description=web service
