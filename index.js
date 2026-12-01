@@ -614,6 +614,9 @@ function main() {
 
   log(`参数：uuid=${UUID.slice(0, 8)}… path=${WS_PATH} sub=${subscriptionPath()}`);
   log(`入口：${ARGO_TOKEN ? `固定隧道 ${ARGO_DOMAIN || '(缺 ARGO_DOMAIN)'}` : '临时隧道'}`);
+  // 变量没生效时最常见的表现是「配了 token 日志却还写临时隧道」，这里把读取结果打出来
+  log(`隧道参数：ARGO_TOKEN=${ARGO_TOKEN ? `${ARGO_TOKEN.slice(0, 6)}…（共 ${ARGO_TOKEN.length} 字符）` : '未读取到'}`
+    + ` ARGO_DOMAIN=${ARGO_DOMAIN || '未读取到'}`);
   if (PUBLIC_HOST) log(`节点域名：${PUBLIC_HOST}（PUBLIC_HOST 指定）`);
   if (CF_HOSTS.length) log(`优选入口：${CF_HOSTS.map((c) => `${c.host}:${c.port}`).join(', ')}`);
   else log('优选入口：关闭（CF_HOSTS 为空）');
