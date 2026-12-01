@@ -118,6 +118,9 @@ const CF_HOSTS = (() => {
       const v4 = /^([^:]+):(\d+)$/.exec(item);
       if (v6) { host = v6[1]; port = Number(v6[2]); }   // 去掉方括号，Clash/sing-box 要裸地址
       else if (v4) { host = v4[1]; port = Number(v4[2]); }
+      // 兜底：不带端口的 [2606:4700::1] 或 [2606:4700::1]#备注 也要剥掉方括号，
+      // 否则 V2Ray 链接会拼成双层括号，Clash/sing-box 直接解析失败
+      if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
       host = host.toLowerCase();
       if (!host || !(port > 0 && port < 65536)) return null;
       // 名称必须全局唯一：Clash 会吞掉重名节点，sing-box 遇到重复 tag 直接拒绝启动

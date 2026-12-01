@@ -117,11 +117,11 @@ https://<你的域名>/healthz
 正常返回：
 
 ```json
-{ "status": "ok", "singbox": "running", "tunnel": "xxxx.trycloudflare.com", "nodes": 2 }
+{"status":"ok"}
 ```
 
-- `"singbox": "running"` 表示内核已启动
-- 若内核挂了，接口会返回 **503** 且 `status` 为 `degraded`，平台会据此重启容器
+- 只返回状态码和状态字段，不带任何服务特征（节点数、隧道域名等只看启动日志）
+- 若内核挂掉，返回 **HTTP 503** + `{"status":"error"}`，平台会据此重启容器
 
 ---
 
