@@ -53,6 +53,9 @@ const CONFIG = {
   // 强制指定节点域名。留空 = 自动用隧道域名（一般不用填）
   PUBLIC_HOST: '',
 
+  // 服务端多路复用。开 = 客户端开 mux 也能正常工作；关 = 只能靠客户端关 mux
+  MULTIPLEX: '1',
+
   // 隧道协议。默认 http2：走内核 TCP 栈，CPU 开销低于用户态 QUIC，
   // 且部分机房对 UDP 长连接限速。实测 QUIC 更快时可改成 'quic'
   TUNNEL_PROTOCOL: 'http2',
@@ -69,6 +72,8 @@ const PORT = Number(process.env.PORT || 3000);   // Node 订阅服务
 const SINGBOX_PORT = 3001;                        // sing-box 数据面（cloudflared 直接指向这里）
 const EARLY_DATA = 2048;
 const EARLY_HEADER = 'Sec-WebSocket-Protocol';
+// 服务端多路复用：开启后客户端开 mux 也能正常协商；设 0 可关闭
+const MULTIPLEX = /^(1|true|yes|on)$/i.test(String(process.env.MULTIPLEX ?? CONFIG.MULTIPLEX ?? '1'));
 
 const SINGBOX_BIN = process.env.SINGBOX_BIN || '/usr/local/bin/sing-box';
 const CLOUDFLARED_BIN = process.env.CLOUDFLARED_BIN || '/usr/local/bin/cloudflared';
@@ -156,6 +161,10 @@ function buildSingboxConfig() {
       listen: '127.0.0.1',
       listen_port: SINGBOX_PORT,
       users: [{ uuid: UUID }],
+      // 服务端开启多路复用：客户端（Xray/sing-box）开 mux 时才能真正协商成功。
+      // 不开的话，客户端发出的 mux 帧会被当成普通数据，表现为速度忽快忽慢。
+      // 未开 mux 的客户端不受影响，照常可用。
+      multiplex: MULTIPLEX ? { enabled: true, padding: false } : { enabled: false },
       transport: {
         type: 'ws',
         path: WS_PATH,
