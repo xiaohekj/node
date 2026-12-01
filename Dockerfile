@@ -45,6 +45,9 @@ RUN apk add --no-cache \
 COPY --from=fetch /out/sing-box /usr/local/bin/sing-box
 COPY --from=fetch /out/cloudflared /usr/local/bin/cloudflared
 
+# 在目标架构下自检：musl/架构不匹配会在这里就失败，而不是等容器启动
+RUN sing-box version && cloudflared --version
+
 WORKDIR /app
 COPY index.js ./
 RUN chown -R app:app /app

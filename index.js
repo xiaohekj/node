@@ -28,7 +28,7 @@ const CONFIG = {
   UUID: '9122a0ff-74f4-476c-a3ae-7b8ec77b12a3',
 
   // Cloudflare 固定隧道。留空 → 自动使用临时隧道（域名每次重启变化）
-  // 填了 token 之后，务必在 CF 后台把 Public Hostname 指向 http://localhost:3001
+  // 填了 token 之后，务必在 CF 后台把 Public Hostname 指向 http://127.0.0.1:3001
   ARGO_TOKEN: '',
   ARGO_DOMAIN: '',
 
@@ -38,6 +38,9 @@ const CONFIG = {
 
   // 节点名前缀
   NODE_NAME: 'subdock',
+
+  // WebSocket 路径。改完客户端要重新拉订阅
+  WS_PATH: '/ws',
 
   // 客户端连接端口（CF 支持 443 / 2053）
   PUBLIC_PORTS: '443,2053',
@@ -50,9 +53,9 @@ const CONFIG = {
   // 强制指定节点域名。留空 = 自动用隧道域名（一般不用填）
   PUBLIC_HOST: '',
 
-  // 隧道连接参数。协议留空 = 跟随 cloudflared 默认（QUIC）
-  // 部分容器网络对 UDP 限速，可改成 'http2' 走 TCP
-  TUNNEL_PROTOCOL: '',
+  // 隧道协议。默认 http2：走内核 TCP 栈，CPU 开销低于用户态 QUIC，
+  // 且部分机房对 UDP 长连接限速。实测 QUIC 更快时可改成 'quic'
+  TUNNEL_PROTOCOL: 'http2',
   // 边缘 IP 版本：'4' / '6' / 'auto'。容器 IPv6 常常残缺，默认锁 4
   TUNNEL_IP_VERSION: '4',
 };
@@ -64,7 +67,6 @@ const CONFIG = {
 // 平台可能注入 PORT（如 Railway/Northflank），必须跟随，否则监听端口与映射端口不一致
 const PORT = Number(process.env.PORT || 3000);   // Node 订阅服务
 const SINGBOX_PORT = 3001;                        // sing-box 数据面（cloudflared 直接指向这里）
-const WS_PATH = '/vless';
 const EARLY_DATA = 2048;
 const EARLY_HEADER = 'Sec-WebSocket-Protocol';
 
@@ -87,6 +89,8 @@ const SUB_PATH = (pick('SUB_PATH', CONFIG.SUB_PATH).replace(/\/+$/, '') || '/sub
 const RAW_SUB_TOKEN = pick('SUB_TOKEN', CONFIG.SUB_TOKEN);
 const SUB_TOKEN = ['none', 'off', '0', 'false', '-'].includes(RAW_SUB_TOKEN.toLowerCase()) ? '' : RAW_SUB_TOKEN;
 const NODE_NAME = pick('NODE_NAME', CONFIG.NODE_NAME);
+// WebSocket 路径（需在 pick 定义之后求值）
+const WS_PATH = (pick('WS_PATH', CONFIG.WS_PATH).replace(/\/+$/, '') || '/ws').replace(/^(?!\/)/, '/');
 const PUBLIC_PORTS = pick('PUBLIC_PORTS', CONFIG.PUBLIC_PORTS)
   .split(',').map((s) => Number(s.trim())).filter((n) => n > 0 && n < 65536);
 const PUBLIC_HOST = pick('PUBLIC_HOST', CONFIG.PUBLIC_HOST)
@@ -96,7 +100,8 @@ const TUNNEL_IP_VERSION = pick('TUNNEL_IP_VERSION', CONFIG.TUNNEL_IP_VERSION).to
 
 // 优选入口：支持 域名 / 域名:端口 / 域名:端口#备注
 const CF_HOSTS = (() => {
-  const names = new Set();
+  // 预置主节点名，避免自定义 #备注 与主节点撞名
+  const names = new Set(PUBLIC_PORTS.map((p) => `${NODE_NAME}-${p}`));
   return pick('CF_HOSTS', CONFIG.CF_HOSTS)
     .split(',').map((s) => s.trim()).filter(Boolean)
     .filter((s) => !['none', 'off', '0', 'false'].includes(s.toLowerCase()))
@@ -107,8 +112,11 @@ const CF_HOSTS = (() => {
       if (hash > 0) { label = item.slice(hash + 1).trim(); item = item.slice(0, hash).trim(); }
       let host = item;
       let port = 443;
-      const m = /^([^:]+):(\d+)$/.exec(item);
-      if (m) { host = m[1]; port = Number(m[2]); }
+      // 支持 [IPv6]:端口 与 域名:端口
+      const v6 = /^\[([^\]]+)\]:(\d+)$/.exec(item);
+      const v4 = /^([^:]+):(\d+)$/.exec(item);
+      if (v6) { host = `[${v6[1]}]`; port = Number(v6[2]); }
+      else if (v4) { host = v4[1]; port = Number(v4[2]); }
       host = host.toLowerCase();
       if (!host || !(port > 0 && port < 65536)) return null;
       // 名称必须全局唯一：Clash 会吞掉重名节点，sing-box 遇到重复 tag 直接拒绝启动
@@ -274,10 +282,13 @@ function buildClash(nodes) {
     tls: true,
     network: 'ws',
     servername: n.sni,
+    // WS 只能走 HTTP/1.1，显式声明可省一次 ALPN 协商回退
+    alpn: ['http/1.1'],
     'skip-cert-verify': false,
     'client-fingerprint': 'chrome',
     'ws-opts': {
-      path: `${n.wsPath}?ed=${EARLY_DATA}`,
+      // 早数据由下面两个字段表达，path 保持纯路径即可
+      path: n.wsPath,
       headers: { Host: n.hostHeader },
       'max-early-data': EARLY_DATA,
       'early-data-header-name': EARLY_HEADER,
@@ -321,6 +332,7 @@ function buildV2ray(nodes) {
       encryption: 'none',
       security: 'tls',
       sni: n.sni,
+      alpn: 'http/1.1',
       fp: 'chrome',
       type: 'ws',
       host: n.hostHeader,
@@ -337,7 +349,12 @@ function buildSingbox(nodes) {
     server: n.server,
     server_port: n.port,
     uuid: n.uuid,
-    tls: { enabled: true, server_name: n.sni, utls: { enabled: true, fingerprint: 'chrome' } },
+    tls: {
+      enabled: true,
+      server_name: n.sni,
+      alpn: ['http/1.1'],
+      utls: { enabled: true, fingerprint: 'chrome' },
+    },
     transport: {
       type: 'ws',
       path: n.wsPath,
@@ -411,7 +428,7 @@ function startSingbox() {
   singboxProc = spawn(SINGBOX_BIN, ['run', '-c', cfgPath], {
     stdio: ['ignore', 'pipe', 'pipe'],
     // 256MB 小内存：限制 Go 运行时堆，避免和 Node 抢内存被 OOM Killer 杀掉
-    // 上限总和压在 200MiB 以内，容器只有 256MB
+    // 上限总和压在 220MiB 以内，容器只有 256MB
     env: { ...process.env, GOMEMLIMIT: '96MiB', GOGC: '50' },
   });
   singboxProc.stdout.on('data', (d) => process.stdout.write(`[sing-box] ${d}`));
@@ -448,7 +465,8 @@ function startCloudflared() {
   const startedAt = Date.now();
   cloudflaredProc = spawn(CLOUDFLARED_BIN, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, GOMEMLIMIT: '40MiB', GOGC: '50' },
+    // cloudflared 空载就占 25-35MB，压到 40MiB 会让它在 0.1 vCPU 上频繁 GC
+    env: { ...process.env, GOMEMLIMIT: '64MiB', GOGC: '50' },
   });
   cloudflaredProc.stdout.on('data', (d) => process.stdout.write(`[cloudflared] ${d}`));
   cloudflaredProc.stderr.on('data', (d) => {
@@ -508,18 +526,11 @@ const server = http.createServer((req, res) => {
   const p = url.pathname.replace(/\/+$/, '') || '/';
 
   if (p === '/healthz') {
-    const nodes = buildNodes(req.headers.host);
-    // 内核挂了要让平台和监控看到，否则容器被判定健康、实际完全不可用
+    // 公网可访问：只回状态码，不带任何服务特征（内核挂了必须 503，否则平台不会自愈）
     const kernelDown = !DISABLE_SINGBOX && !singboxProc;
-    return send(res, kernelDown ? 503 : 200, JSON.stringify({
-      status: kernelDown ? 'degraded' : 'ok',
-      version: VERSION,
-      singbox: singboxProc ? 'running' : (DISABLE_SINGBOX ? 'disabled' : 'stopped'),
-      tunnel: tunnelDomain || null,
-      nodes: nodes.length,
-      sub: SUB_TOKEN ? 'token' : 'open',
-      uptime: Math.round(process.uptime()),
-    }, null, 2), { 'Content-Type': 'application/json; charset=utf-8' });
+    return send(res, kernelDown ? 503 : 200,
+      JSON.stringify({ status: kernelDown ? 'error' : 'ok' }),
+      { 'Content-Type': 'application/json; charset=utf-8' });
   }
 
   if (p === '/') {
@@ -534,7 +545,7 @@ const server = http.createServer((req, res) => {
         'tunnel not ready',
         '',
         ARGO_TOKEN
-          ? '已在 CF 后台把 Public Hostname 指向 http://localhost:3001 了吗？没填 ARGO_DOMAIN 也会导致这个错误。'
+          ? '已在 CF 后台把 Public Hostname 指向 http://127.0.0.1:3001 了吗？没填 ARGO_DOMAIN 也会导致这个错误。'
           : '临时隧道还在建立，几秒后再刷新。',
       ].join('\n'));
     }

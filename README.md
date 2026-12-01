@@ -234,7 +234,8 @@ SUB_TOKEN: 'mysecret',
 | `PUBLIC_PORTS` | `443,2053` | 客户端连接端口，逗号分隔 |
 | `CF_HOSTS` | 空 | 优选入口，格式 `域名` / `域名:端口` / `域名:端口#备注`，逗号分隔；空 = 关闭 |
 | `PUBLIC_HOST` | 空 | 强制节点域名；空 = 自动用隧道域名 |
-| `TUNNEL_PROTOCOL` | 空 | 隧道协议：空 = cloudflared 默认（QUIC）；可填 `http2` / `quic` / `auto` |
+| `TUNNEL_PROTOCOL` | `http2` | 隧道协议：`http2` / `quic` / `auto`。容器网络对 UDP 限速时保持 http2 |
+| `WS_PATH` | `/ws` | WebSocket 路径，改动后客户端要重新拉订阅 |
 | `TUNNEL_IP_VERSION` | `4` | 连 CF 边缘用 IPv4；容器 IPv6 残缺时不要改成 6 |
 
 优选入口示例：
