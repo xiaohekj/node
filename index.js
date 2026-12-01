@@ -41,6 +41,13 @@ const CONFIG = {
 
   // 客户端连接端口（CF 支持 443 / 2053）
   PUBLIC_PORTS: '443,2053',
+
+  // 优选入口：客户端连这些 CF 前置域名，SNI/Host 仍是自己的隧道域名
+  // 留空 = 关闭；多个用逗号分隔，例如 'saas.sin.fan,cf.example.com'
+  CF_HOSTS: '',
+
+  // 强制指定节点域名。留空 = 自动用隧道域名（一般不用填）
+  PUBLIC_HOST: '',
 };
 
 // ==================================================================
@@ -75,6 +82,10 @@ const SUB_TOKEN = ['none', 'off', '0', 'false', '-'].includes(RAW_SUB_TOKEN.toLo
 const NODE_NAME = pick('NODE_NAME', CONFIG.NODE_NAME);
 const PUBLIC_PORTS = pick('PUBLIC_PORTS', CONFIG.PUBLIC_PORTS)
   .split(',').map((s) => Number(s.trim())).filter((n) => n > 0 && n < 65536);
+const PUBLIC_HOST = pick('PUBLIC_HOST', CONFIG.PUBLIC_HOST)
+  .toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+const CF_HOSTS = pick('CF_HOSTS', CONFIG.CF_HOSTS)
+  .toLowerCase().split(',').map((s) => s.trim()).filter((h) => h && !['none', 'off', '0', 'false'].includes(h));
 
 const nowIso = () => new Date().toISOString();
 // 同步写 fd：崩溃时日志不会被缓冲吞掉
@@ -130,6 +141,7 @@ function stripPort(h) {
  * 客户端拿到这种节点只会静默失败，所以宁可直接 503。
  */
 function entryHost(reqHost) {
+  if (PUBLIC_HOST) return PUBLIC_HOST;
   if (tunnelDomain) return tunnelDomain;
   return DISABLE_TUNNEL ? stripPort(reqHost) : '';
 }
@@ -137,7 +149,8 @@ function entryHost(reqHost) {
 function buildNodes(reqHost) {
   const host = entryHost(reqHost);
   if (!host) return [];
-  return PUBLIC_PORTS.map((port) => ({
+
+  const nodes = PUBLIC_PORTS.map((port) => ({
     name: `${NODE_NAME}-${port}`,
     server: host,
     port,
@@ -146,6 +159,20 @@ function buildNodes(reqHost) {
     wsPath: WS_PATH,
     uuid: UUID,
   }));
+
+  // 优选入口：server 换成 CF 前置域名，SNI/Host 仍是自己的域名（CF 按 SNI 回源）
+  for (const cf of CF_HOSTS) {
+    nodes.push({
+      name: `${NODE_NAME}-cf-443`,
+      server: cf,
+      port: 443,
+      sni: host,
+      hostHeader: host,
+      wsPath: WS_PATH,
+      uuid: UUID,
+    });
+  }
+  return nodes;
 }
 
 function prune(v) {
@@ -500,6 +527,9 @@ function main() {
 
   log(`参数：uuid=${UUID.slice(0, 8)}… path=${WS_PATH} sub=${subscriptionPath()}`);
   log(`入口：${ARGO_TOKEN ? `固定隧道 ${ARGO_DOMAIN || '(缺 ARGO_DOMAIN)'}` : '临时隧道'}`);
+  if (PUBLIC_HOST) log(`节点域名：${PUBLIC_HOST}（PUBLIC_HOST 指定）`);
+  if (CF_HOSTS.length) log(`优选入口：${CF_HOSTS.join(', ')}`);
+  else log('优选入口：关闭（CF_HOSTS 为空）');
   if (ARGO_TOKEN && !ARGO_DOMAIN) {
     warn('已填 ARGO_TOKEN 但没填 ARGO_DOMAIN：节点地址无法生成，订阅会返回 503');
   }

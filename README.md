@@ -128,6 +128,8 @@ https://<你的域名>/healthz
 
 不配置也能用，但隧道域名是临时的，**重启后会变**，客户端要重新拉订阅。
 
+隧道只会启动一种：**填了 `ARGO_TOKEN` 就走固定隧道，没填就走临时隧道**，不会同时开两个。
+
 ### 3.1 创建隧道
 
 Cloudflare → **Zero Trust → Networks → Tunnels → Create a tunnel** → 选 **Cloudflared** → 起名 → 复制 **token**（`eyJ...` 开头）。
@@ -228,6 +230,10 @@ SUB_TOKEN: 'mysecret',
 | `SUB_TOKEN` | 空 | 空 = 不校验；填了就要带令牌 |
 | `NODE_NAME` | `subdock` | 节点名前缀 |
 | `PUBLIC_PORTS` | `443,2053` | 客户端连接端口，逗号分隔 |
+| `CF_HOSTS` | 空 | 优选入口域名，逗号分隔；空 = 关闭 |
+| `PUBLIC_HOST` | 空 | 强制节点域名；空 = 自动用隧道域名 |
+
+**每个字段都支持两种改法**：改上面的 `CONFIG`，或加同名环境变量（环境变量优先，改完重新部署即时生效，不用重新构建）。
 
 改完提交 → 重新构建（新 tag）→ 平台切镜像。
 
