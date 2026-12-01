@@ -1,147 +1,261 @@
 # subdock
 
-单容器节点服务。**零环境变量**，配置全写在 `index.js` 顶部的 `CONFIG` 里。
-数据面不经过 Node 中转，直接由 cloudflared 打给 sing-box——这是速度的关键。
+一个容器 = 一个 VLESS-WS 节点 + 一个订阅地址。
 
-> 仅用于个人合法用途。请遵守平台条款与当地法律法规。
+| 项 | 值 |
+|---|---|
+| 协议 | VLESS + WebSocket + TLS |
+| 订阅 | `https://<域名>/sub`，Clash / v2rayN / sing-box / 小火箭通用 |
+| 端口 | `3000` 订阅服务，`3001` 数据面（内部） |
+| 环境变量 | **不需要**，配置全在 `index.js` 顶部 |
+
+下面按「Fork 之后」的顺序写，照着做即可。
 
 ---
 
-## 1. 架构
+## 一、Fork 并构建镜像
+
+### 1.1 Fork 仓库
+
+页面右上角 **Fork** → 选中你的账号。
+
+> 建议 Fork 后把仓库设为 **Private**（Settings → 最下方 Change visibility → Make private）。
+> 原因：`index.js` 里会写隧道 token，公开仓库等于公开密钥。
+
+### 1.2 开启 Actions 写权限
+
+**Settings → Actions → General** → 拉到底部 **Workflow permissions** → 选 **Read and write permissions** → **Save**
+
+> 不设这一步，推送镜像会报 `denied: permission_denied`。
+> 只需做一次，永久有效。
+
+### 1.3 手动触发构建
+
+**Actions** → 左侧选 `docker` → 右侧 **Run workflow**：
+
+| 输入 | 填什么 |
+|---|---|
+| Use workflow from | `main` |
+| tag | `v1.0.0`（**不能填 latest**，见下方说明） |
+| latest | 勾选 |
+
+点绿色 **Run workflow**，等 2～4 分钟。
+
+### 1.4 确认构建成功
+
+工作流里有两个 job，都要变绿：
+
+| Job | 作用 |
+|---|---|
+| `build` | 构建 amd64 + arm64 镜像并推送 |
+| `smoke` | 真实启动容器，校验 `/healthz` 与订阅输出 |
+
+产物地址：
 
 ```
-客户端 ──TLS──▶ Cloudflare 边缘 ──隧道──▶ cloudflared ──▶ sing-box :3001   （数据面）
-                                                          ▲
-平台域名 ──HTTPS──▶ Node :3000 ──▶ /sub 订阅                     （控制面，流量极小）
+ghcr.io/<你的用户名>/<仓库名>:v1.0.0
 ```
 
-| 端口 | 进程 | 职责 |
-|---|---|---|
-| 3001 | sing-box | VLESS-WS，**所有流量走这里** |
-| 3000 | Node | 只输出订阅，不碰数据 |
+> **为什么 tag 不能填 `latest`**：Northflank 导入镜像时不允许目标标签为 `latest`，也不允许覆盖同名标签。所以每发一版用一个新版本号。
 
-关键点：**cloudflared 指向 3001，不是 3000**。Node 一旦插进数据面，0.1 vCPU 上会把速度压到个位数 Mbps（实测 8.9 Mbps vs 直连 59 Mbps）。
+---
 
-## 2. 零配置
+## 二、部署到 Northflank
 
-改配置只需要编辑 `index.js` 第 22 行开始的那一块：
+### 2.1 创建服务
+
+**Workloads → Services → + New → Service**
+
+| 字段 | 填什么 |
+|---|---|
+| Name | `xiaohe`（任意） |
+| Deployment source | **Northflank**（用镜像库里的） |
+| Image | `<你的镜像名>` |
+| Group | `No group` |
+| Image tag | `v1.0.0` |
+
+> 若镜像库里还没有，先到 **Config & data → Images** 导入 `ghcr.io/<用户名>/<仓库名>:v1.0.0`。
+> 也可以直接选 **External image**，填完整地址 `ghcr.io/<用户名>/<仓库名>:latest`，不用导入。
+
+### 2.2 网络
+
+**+ Add port**：
+
+| 字段 | 值 |
+|---|---|
+| Port | `3000` |
+| Protocol | `HTTP` |
+| Accessibility | `Public` |
+
+> 只需要这一个端口。`3001` 是容器内部的，不要暴露。
+
+### 2.3 环境变量
+
+**留空。**
+
+全部配置写在 `index.js` 顶部的 `CONFIG` 里，部署时不需要填任何变量。
+
+### 2.4 资源与健康检查
+
+| 项 | 值 |
+|---|---|
+| 计算计划 | `nf-compute-10`（0.1 vCPU / 256 MB） |
+| 实例数 | `1` |
+| 健康检查 | `GET /healthz`，端口 `3000` |
+| 卷 | 不需要 |
+
+点 **Create service**，等状态变 **Running**。
+
+### 2.5 验证
+
+浏览器打开：
+
+```
+https://<你的域名>/healthz
+```
+
+正常返回：
+
+```json
+{ "status": "ok", "singbox": "running", "tunnel": "xxxx.trycloudflare.com", "nodes": 2 }
+```
+
+`"singbox": "running"` 表示内核已启动。
+
+---
+
+## 三、配置固定隧道（可选，推荐）
+
+不配置也能用，但隧道域名是临时的，**重启后会变**，客户端要重新拉订阅。
+
+### 3.1 创建隧道
+
+Cloudflare → **Zero Trust → Networks → Tunnels → Create a tunnel** → 选 **Cloudflared** → 起名 → 复制 **token**（`eyJ...` 开头）。
+
+### 3.2 添加 Public Hostname
+
+在该隧道里 **+ Add a public hostname**：
+
+| 字段 | 值 |
+|---|---|
+| Subdomain | `node` |
+| Domain | 你的域名 |
+| Service Type | `HTTP` |
+| URL | **`localhost:3001`** |
+
+> ⚠️ 必须填 `3001`，不能填 `3000`。
+> `3000` 只提供订阅，不转发流量，填错会连不上。
+
+### 3.3 填进 CONFIG
+
+编辑 `index.js` 第 22 行附近：
 
 ```js
 const CONFIG = {
-  UUID: '9122a0ff-74f4-476c-a3ae-7b8ec77b12a3',  // 节点 UUID，可自己换
-  ARGO_TOKEN: '',      // 固定隧道 token，留空 → 自动用临时隧道
-  ARGO_DOMAIN: '',     // 固定隧道域名
-  SUB_PATH: '/sub',    // 订阅路径
-  SUB_TOKEN: '',       // 留空 = 谁都能订阅；填一串 = 需带令牌
-  NODE_NAME: 'subdock',
-  PUBLIC_PORTS: '443,2053',
+  ARGO_TOKEN: 'eyJhIjoi...',        // 3.1 复制的 token
+  ARGO_DOMAIN: 'node.example.com',  // 3.2 填的域名
+  ...
 };
 ```
 
-**平台上一个环境变量都不用配。** 环境变量只是调试时的临时覆盖（`UUID` / `ARGO_TOKEN` 等同名变量），生产不需要。
+提交后重新触发一次构建（新 tag，如 `v1.0.1`），再在 Northflank 里切换镜像。
 
-## 3. 订阅地址
+### 3.4 重启后确认
+
+日志中应出现：
+
+```
+cloudflared 已启动（固定隧道）
+Cloudflare 后台的 Public Hostname 必须指向 http://localhost:3001
+```
+
+---
+
+## 四、获取订阅地址
+
+### 4.1 地址格式
 
 ```
 https://<平台域名>/sub
 ```
 
-一个地址，按客户端 UA 自动分流：
+例子：
+
+```
+https://p01--xiaohe--wtnxwqw5r7yx.code.run/sub
+```
+
+### 4.2 直接粘进客户端
+
+同一个地址，各客户端自动识别格式：
 
 | 客户端 | 返回 |
 |---|---|
-| Clash Verge / mihomo / Stash | Clash YAML |
-| sing-box 系 | sing-box JSON |
-| v2rayN / 小火箭 / 其他 | Base64 链接 |
+| Clash Verge / mihomo / Stash | YAML |
+| sing-box 系 | JSON |
+| v2rayN / 小火箭 / Hiddify | Base64 |
 
-手动指定：`?target=clash` / `?target=v2rayn` / `?target=singbox`。
-
-节点数量 = `PUBLIC_PORTS` 的个数（默认 443 + 2053 两个节点，指向同一个内核）。
-
-## 4. 部署
-
-### 4.1 构建（手动触发）
-
-Actions → `docker` → Run workflow，`tag` 填版本号（如 `v3.0.0`）。
-首次需在 Settings → Actions → General 把 Workflow permissions 设为 **Read and write**。
-
-### 4.2 平台侧
-
-1. Create service → **Deploy Docker image** → `ghcr.io/<owner>/<repo>:<tag>`
-2. Ports：容器端口 `3000`，HTTP，Public（**只给订阅用**）
-3. **环境变量：一个都不用填**
-4. Health check：`GET /healthz`，端口 3000
-5. 不需要卷
-
-### 4.3 隧道
-
-**临时隧道**（不填 `ARGO_TOKEN`）：启动时自动开，日志里会打印
+想看具体格式，加参数：
 
 ```
-临时隧道域名：xxx-yyyy.trycloudflare.com（重启会变）
+?target=clash
+?target=v2rayn
+?target=singbox
 ```
 
-域名重启就变，但订阅地址不变，客户端刷新订阅即可。
+### 4.3 加订阅令牌（可选）
 
-**固定隧道**（填 `ARGO_TOKEN` + `ARGO_DOMAIN`）：
+默认无令牌，知道地址即可订阅。要加保护，改 CONFIG：
 
-⚠️ **CF 后台的 Public Hostname 必须指向 `http://localhost:3001`**，不是 3000。
-指向 3000 会让数据绕经 Node，速度掉回个位数 Mbps。
+```js
+SUB_TOKEN: 'mysecret',
+```
 
-## 5. 速度
+地址变成 `https://<域名>/sub/mysecret`。
 
-同一平台、同一区域、同一隧道的对比：
+---
 
-| 部署方式 | 速度 |
-|---|---|
-| 直连平台域名（无隧道） | 0.07 Mbps |
-| **Node 中转 + 隧道**（旧架构） | **8.9 Mbps** |
-| 内核直连 + 隧道（本架构，参考同类项目） | **59 Mbps** |
+## 五、修改配置
 
-结论：**Node 不能出现在数据面**。它能处理订阅这种几 KB 的请求，但转发视频流量时，用户态拷贝在 0.1 vCPU 上就是硬瓶颈。
+所有配置都在 `index.js` 顶部 `CONFIG`：
 
-仍会受跨境链路影响（RTT 200ms 左右），如果速度仍不满意，只能换更近的区域或改用 VPS + Hysteria2。
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `UUID` | 固定值 | 节点 UUID，可自己换（格式 8-4-4-4-12） |
+| `ARGO_TOKEN` | 空 | 固定隧道 token，留空用临时隧道 |
+| `ARGO_DOMAIN` | 空 | 固定隧道域名 |
+| `SUB_PATH` | `/sub` | 订阅路径 |
+| `SUB_TOKEN` | 空 | 空 = 不校验；填了就要带令牌 |
+| `NODE_NAME` | `subdock` | 节点名前缀 |
+| `PUBLIC_PORTS` | `443,2053` | 客户端连接端口，逗号分隔 |
 
-## 6. 测试记录
+改完提交 → 重新构建（新 tag）→ 平台切镜像。
 
-本地实跑（Windows 11 + Node v22.23.5）：
+---
 
-| 项目 | 结果 |
-|---|---|
-| `node --check index.js` | 通过 |
-| `node index.js --print-config` | 单入站 `vless@3001 /vless`，出站 `direct` |
-| 功能测试（12 项断言） | **12 通过 / 0 失败** |
-| Clash YAML 能被 js-yaml 正常解析 | 通过（自写序列化器，无第三方依赖） |
+## 六、常见问题
 
-覆盖：healthz 字段、节点数（443+2053）、隧道域名识别、无令牌模式、`/sub` 三种格式、UUID 与地址正确、错误路径 404。
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 构建报 `permission_denied` | 没开 Actions 写权限 | 回到 1.2 |
+| 构建报 `sing-box: not found` | 用了 glibc 包 | 已修复，同步最新代码 |
+| 导入镜像提示 tag 已存在 | 同名标签不能覆盖 | 换个新版本号构建 |
+| 健康检查一直红 | 端口不是 3000 / 协议不是 HTTP | 检查 2.2 |
+| `/healthz` 里 `singbox: stopped` | 内核启动失败 | 看日志里 `sing-box` 开头的行 |
+| `/sub` 返回 503 | 隧道还没就绪 | 等几秒重试；固定隧道检查 3.2 是否填 3001 |
+| 节点能连但打不开网页 | 隧道指向了 3000 | 改成 `localhost:3001` |
+| 重启后订阅地址变了 | 用了临时隧道 | 按第三节配固定隧道 |
+| 日志出现「收到发往 3000 的 WebSocket」 | 同「节点能连但打不开网页」 | 改 `localhost:3001` |
 
-**未验证**
+---
 
-| 项 | 原因 |
-|---|---|
-| 镜像内真实运行 | 本机无 Docker，需以 CI 构建结果为准 |
-| 59 Mbps 是否复现 | 需部署后实测 |
-| 客户端真实导入 | 环境内无客户端 |
-
-## 7. 已知限制
-
-- **只有 VLESS-WS 一种协议**。多协议要求多个入口端口，而一个隧道 hostname 只能指向一个端口，硬塞回去就得让 Node 中转，速度会崩。取舍选了速度。
-- 只能走 HTTP/WebSocket（平台限制）。Reality / Hysteria2 需要公网 TCP/UDP，PaaS 免费档不提供（L4 负载均衡器 $50/月）。
-- 无管理后台、无二维码。
-- `CONFIG.UUID` 是公开的，知道域名的人就能用你的节点；要保护就给 `SUB_TOKEN` 填一串。
-
-## 8. 文件清单
+## 七、文件说明
 
 | 文件 | 作用 |
 |---|---|
-| `index.js` | 全部逻辑：CONFIG 配置区、sing-box 编排、订阅三种格式 |
-| `Dockerfile` | Alpine + node + sing-box + cloudflared |
-| `.github/workflows/docker.yml` | 手动触发的多架构构建与冒烟测试 |
-| `.gitattributes` | 强制 LF，防止 Dockerfile 被 CRLF 破坏 |
-| `README.md` | 本文档 |
+| `index.js` | 全部逻辑与配置 |
+| `Dockerfile` | 镜像定义（含 sing-box 与 cloudflared） |
+| `.github/workflows/docker.yml` | 手动触发的构建流程 |
+| `.gitattributes` | 固定换行符，防止 Dockerfile 被 CRLF 破坏 |
 
-**没有 npm 依赖**，构建时不需要 `npm install`，也没有 `node_modules`。Clash 的 YAML 由 `index.js` 内部一个 40 行的序列化器生成。
-
-## 9. 许可证
-
-MIT
+无 npm 依赖，构建时不执行 `npm install`。
