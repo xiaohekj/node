@@ -94,6 +94,8 @@ const warn = (...a) => { try { fs.writeSync(2, `${nowIso()} ${a.join(' ')}\n`); 
 
 // 临时隧道启动后解析出来的域名
 let tunnelDomain = ARGO_DOMAIN;
+// cloudflared 日志尾部缓冲，用于跨 chunk 匹配临时隧道域名
+let cfBuf = '';
 
 // ==================================================================
 //  sing-box
@@ -161,9 +163,10 @@ function buildNodes(reqHost) {
   }));
 
   // 优选入口：server 换成 CF 前置域名，SNI/Host 仍是自己的域名（CF 按 SNI 回源）
-  for (const cf of CF_HOSTS) {
+  // 名称必须唯一：Clash 会吞掉重名节点，sing-box 遇到重复 tag 直接拒绝启动
+  CF_HOSTS.forEach((cf, i) => {
     nodes.push({
-      name: `${NODE_NAME}-cf-443`,
+      name: `${NODE_NAME}-cf${i + 1}-443`,
       server: cf,
       port: 443,
       sni: host,
@@ -171,7 +174,7 @@ function buildNodes(reqHost) {
       wsPath: WS_PATH,
       uuid: UUID,
     });
-  }
+  });
   return nodes;
 }
 
@@ -344,7 +347,13 @@ function subscriptionPath() {
 let shuttingDown = false;
 let singboxProc = null;
 let cloudflaredProc = null;
-let restartTimer = null;
+let singboxTimer = null;
+let cloudflaredTimer = null;
+let singboxFails = 0;
+let cloudflaredFails = 0;
+
+/** 指数退避：3s → 6s → 12s → … 上限 60s，避免崩溃时每 3 秒狂拉起吃满 CPU */
+const backoff = (fails) => Math.min(3000 * (2 ** Math.max(0, fails - 1)), 60000);
 
 function startSingbox() {
   if (DISABLE_SINGBOX) {
@@ -365,15 +374,23 @@ function startSingbox() {
   }
   log('sing-box 配置校验通过');
 
-  singboxProc = spawn(SINGBOX_BIN, ['run', '-c', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const startedAt = Date.now();
+  singboxProc = spawn(SINGBOX_BIN, ['run', '-c', cfgPath], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    // 256MB 小内存：限制 Go 运行时堆，避免和 Node 抢内存被 OOM Killer 杀掉
+    env: { ...process.env, GOMEMLIMIT: '160MiB', GOGC: '50' },
+  });
   singboxProc.stdout.on('data', (d) => process.stdout.write(`[sing-box] ${d}`));
   singboxProc.stderr.on('data', (d) => process.stderr.write(`[sing-box] ${d}`));
   singboxProc.on('error', (e) => warn(`无法启动 sing-box：${e.message}`));
   singboxProc.on('exit', (code, signal) => {
     singboxProc = null;
     if (shuttingDown) return;
-    warn(`sing-box 退出（code=${code} signal=${signal}），3 秒后重启`);
-    restartTimer = setTimeout(startSingbox, 3000);
+    // 稳定运行超过 60 秒才算一次正常退出，重新计数
+    singboxFails = Date.now() - startedAt > 60000 ? 1 : singboxFails + 1;
+    const wait = backoff(singboxFails);
+    warn(`sing-box 退出（code=${code} signal=${signal}），${Math.round(wait / 1000)} 秒后重启（连续第 ${singboxFails} 次）`);
+    singboxTimer = setTimeout(startSingbox, wait);
   });
   log(`sing-box 已启动：127.0.0.1:${SINGBOX_PORT}${WS_PATH}（数据面，直接对客户端）`);
 }
@@ -389,13 +406,19 @@ function startCloudflared() {
     ? ['tunnel', '--no-autoupdate', 'run', '--token', ARGO_TOKEN]
     : ['tunnel', '--no-autoupdate', '--url', target];
 
-  cloudflaredProc = spawn(CLOUDFLARED_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const startedAt = Date.now();
+  cloudflaredProc = spawn(CLOUDFLARED_BIN, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GOMEMLIMIT: '64MiB', GOGC: '50' },
+  });
   cloudflaredProc.stdout.on('data', (d) => process.stdout.write(`[cloudflared] ${d}`));
   cloudflaredProc.stderr.on('data', (d) => {
     const text = String(d);
     process.stderr.write(`[cloudflared] ${text}`);
     if (!ARGO_TOKEN && !tunnelDomain) {
-      const m = /https:\/\/([a-z0-9-]+\.trycloudflare\.com)/i.exec(text);
+      // URL 可能被拆到两个 chunk 里，保留尾部再匹配，避免永久匹配不到
+      cfBuf = (cfBuf + text).slice(-4096);
+      const m = /https:\/\/([a-z0-9-]+\.trycloudflare\.com)/i.exec(cfBuf);
       if (m) {
         tunnelDomain = m[1];
         log(`临时隧道域名：${tunnelDomain}（重启会变，长期用请配固定隧道）`);
@@ -406,15 +429,20 @@ function startCloudflared() {
   cloudflaredProc.on('exit', (code, signal) => {
     cloudflaredProc = null;
     if (shuttingDown) return;
-    warn(`cloudflared 退出（code=${code} signal=${signal}），3 秒后重启`);
+    cloudflaredFails = Date.now() - startedAt > 60000 ? 1 : cloudflaredFails + 1;
+    const wait = backoff(cloudflaredFails);
+    warn(`cloudflared 退出（code=${code} signal=${signal}），${Math.round(wait / 1000)} 秒后重启（连续第 ${cloudflaredFails} 次）`);
     // 临时隧道换了进程就会换域名，先清空，避免订阅继续发旧域名
-    if (!ARGO_TOKEN) tunnelDomain = '';
-    restartTimer = setTimeout(startCloudflared, 3000);
+    if (!ARGO_TOKEN) {
+      tunnelDomain = '';
+      cfBuf = '';
+    }
+    cloudflaredTimer = setTimeout(startCloudflared, wait);
   });
 
   if (ARGO_TOKEN) {
     log('cloudflared 已启动（固定隧道）');
-    log(`重要：CF 后台的 Public Hostname 必须指向 http://localhost:${SINGBOX_PORT}`);
+    log(`重要：CF 后台的 Public Hostname 必须指向 http://127.0.0.1:${SINGBOX_PORT}`);
   } else {
     log(`cloudflared 已启动（临时隧道）→ 回源 ${target}`);
   }
@@ -431,7 +459,6 @@ function send(res, code, body, headers = {}) {
     'Content-Length': buf.length,
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
-    Server: `subdock/${VERSION}`,
   }, headers));
   res.end(buf);
 }
@@ -443,8 +470,10 @@ const server = http.createServer((req, res) => {
 
   if (p === '/healthz') {
     const nodes = buildNodes(req.headers.host);
-    return send(res, 200, JSON.stringify({
-      status: 'ok',
+    // 内核挂了要让平台和监控看到，否则容器被判定健康、实际完全不可用
+    const kernelDown = !DISABLE_SINGBOX && !singboxProc;
+    return send(res, kernelDown ? 503 : 200, JSON.stringify({
+      status: kernelDown ? 'degraded' : 'ok',
       version: VERSION,
       singbox: singboxProc ? 'running' : (DISABLE_SINGBOX ? 'disabled' : 'stopped'),
       tunnel: tunnelDomain || null,
@@ -458,7 +487,7 @@ const server = http.createServer((req, res) => {
     return send(res, 200, [
       'subdock is running',
       '',
-      `subscription: ${subscriptionPath()}`,
+      `subscription: ${SUB_TOKEN ? `${SUB_PATH}/<token>` : SUB_PATH}`,
       'one URL for Clash / sing-box / v2rayN / Shadowrocket',
     ].join('\n'));
   }
@@ -494,7 +523,7 @@ server.on('upgrade', (req, socket) => {
   if (upgradeWarned) return;
   upgradeWarned = true;
   warn(`收到发往 ${PORT} 的 WebSocket：数据面应直连 ${SINGBOX_PORT}，`
-    + `请把 Cloudflare 的 Public Hostname 改成 http://localhost:${SINGBOX_PORT}`);
+    + `请把 Cloudflare 的 Public Hostname 改成 http://127.0.0.1:${SINGBOX_PORT}`);
 });
 
 // ==================================================================
@@ -505,7 +534,8 @@ function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   log(`收到 ${signal}，正在关闭`);
-  if (restartTimer) clearTimeout(restartTimer);
+  if (singboxTimer) clearTimeout(singboxTimer);
+  if (cloudflaredTimer) clearTimeout(cloudflaredTimer);
   for (const c of [singboxProc, cloudflaredProc]) {
     if (c) { try { c.kill('SIGTERM'); } catch (_) { /* ignore */ } }
   }

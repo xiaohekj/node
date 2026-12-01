@@ -120,7 +120,8 @@ https://<你的域名>/healthz
 { "status": "ok", "singbox": "running", "tunnel": "xxxx.trycloudflare.com", "nodes": 2 }
 ```
 
-`"singbox": "running"` 表示内核已启动。
+- `"singbox": "running"` 表示内核已启动
+- 若内核挂了，接口会返回 **503** 且 `status` 为 `degraded`，平台会据此重启容器
 
 ---
 
@@ -143,14 +144,15 @@ Cloudflare → **Zero Trust → Networks → Tunnels → Create a tunnel** → �
 | Subdomain | `node` |
 | Domain | 你的域名 |
 | Service Type | `HTTP` |
-| URL | **`localhost:3001`** |
+| URL | **`127.0.0.1:3001`** |
 
 > ⚠️ 必须填 `3001`，不能填 `3000`。
 > `3000` 只提供订阅，不转发流量，填错会连不上。
+> 用 `127.0.0.1` 而不是 `localhost`：Alpine 里 `localhost` 可能先解析到 `::1`，而内核只监听 IPv4。
 
 ### 3.3 填进 CONFIG
 
-编辑 `index.js` 第 22 行附近：
+编辑 `index.js` 第 26 行附近：
 
 ```js
 const CONFIG = {
@@ -168,7 +170,7 @@ const CONFIG = {
 
 ```
 cloudflared 已启动（固定隧道）
-Cloudflare 后台的 Public Hostname 必须指向 http://localhost:3001
+Cloudflare 后台的 Public Hostname 必须指向 http://127.0.0.1:3001
 ```
 
 ---
@@ -233,9 +235,7 @@ SUB_TOKEN: 'mysecret',
 | `CF_HOSTS` | 空 | 优选入口域名，逗号分隔；空 = 关闭 |
 | `PUBLIC_HOST` | 空 | 强制节点域名；空 = 自动用隧道域名 |
 
-**每个字段都支持两种改法**：改上面的 `CONFIG`，或加同名环境变量（环境变量优先，改完重新部署即时生效，不用重新构建）。
-
-改完提交 → 重新构建（新 tag）→ 平台切镜像。
+**每个字段都支持两种改法**：改上面的 `CONFIG`，或加同名环境变量（环境变量优先，改完重启服务即生效，不用重新构建）。
 
 ---
 
@@ -247,11 +247,12 @@ SUB_TOKEN: 'mysecret',
 | 构建报 `sing-box: not found` | 用了 glibc 包 | 已修复，同步最新代码 |
 | 导入镜像提示 tag 已存在 | 同名标签不能覆盖 | 换个新版本号构建 |
 | 健康检查一直红 | 端口不是 3000 / 协议不是 HTTP | 检查 2.2 |
-| `/healthz` 里 `singbox: stopped` | 内核启动失败 | 看日志里 `sing-box` 开头的行 |
+| `/healthz` 返回 503 | 内核没起来 | 看日志里 `sing-box` 开头的行 |
 | `/sub` 返回 503 | 隧道还没就绪 | 等几秒重试；固定隧道检查 3.2 是否填 3001 |
-| 节点能连但打不开网页 | 隧道指向了 3000 | 改成 `localhost:3001` |
+| 节点能连但打不开网页 | 隧道指向了 3000 | 改成 `127.0.0.1:3001` |
 | 重启后订阅地址变了 | 用了临时隧道 | 按第三节配固定隧道 |
-| 日志出现「收到发往 3000 的 WebSocket」 | 同「节点能连但打不开网页」 | 改 `localhost:3001` |
+| 日志出现「收到发往 3000 的 WebSocket」 | 同「节点能连但打不开网页」 | 改 `127.0.0.1:3001` |
+| 客户端提示节点重名 | 旧版本 CF 节点名重复 | 已修复，用新版本 |
 
 ---
 
