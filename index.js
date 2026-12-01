@@ -58,6 +58,12 @@ const CONFIG = {
   // 服务端多路复用。开 = 客户端开 mux 也能正常工作；关 = 只能靠客户端关 mux
   MULTIPLEX: '1',
 
+  // 子进程内存软上限（GOMEMLIMIT）。默认值按 256MB 小容器定：Node 64MB + 两者共 160MB
+  // 内存更大的平台（如 1GB 以上）建议放宽，例如 SINGBOX_MEM=512MiB、CLOUDFLARED_MEM=128MiB
+  // 填 0 = 不限制，交给系统
+  SINGBOX_MEM: '96MiB',
+  CLOUDFLARED_MEM: '64MiB',
+
   // 隧道协议。默认 http2：走内核 TCP 栈，CPU 开销低于用户态 QUIC，
   // 且部分机房对 UDP 长连接限速。实测 QUIC 更快时可改成 'quic'
   TUNNEL_PROTOCOL: 'http2',
@@ -97,6 +103,13 @@ const SUB_PATH = (pick('SUB_PATH', CONFIG.SUB_PATH).replace(/\/+$/, '') || '/sub
 const RAW_SUB_TOKEN = pick('SUB_TOKEN', CONFIG.SUB_TOKEN);
 const SUB_TOKEN = ['none', 'off', '0', 'false', '-'].includes(RAW_SUB_TOKEN.toLowerCase()) ? '' : RAW_SUB_TOKEN;
 const NODE_NAME = pick('NODE_NAME', CONFIG.NODE_NAME);
+// 子进程内存上限（GOMEMLIMIT）。0/off/none 统一归一成空串 = 不限制
+const normMem = (v) => {
+  const s = String(v || '').trim();
+  return (!s || ['0', 'off', 'false', 'none'].includes(s.toLowerCase())) ? '' : s;
+};
+const SINGBOX_MEM = normMem(pick('SINGBOX_MEM', CONFIG.SINGBOX_MEM));
+const CLOUDFLARED_MEM = normMem(pick('CLOUDFLARED_MEM', CONFIG.CLOUDFLARED_MEM));
 // WebSocket 路径（需在 pick 定义之后求值）
 const WS_PATH = (pick('WS_PATH', CONFIG.WS_PATH).replace(/\/+$/, '') || '/ws').replace(/^(?!\/)/, '/');
 const PUBLIC_PORTS = pick('PUBLIC_PORTS', CONFIG.PUBLIC_PORTS)
@@ -433,6 +446,18 @@ let cloudflaredFails = 0;
 /** 指数退避：3s → 6s → 12s → … 上限 60s，避免崩溃时每 3 秒狂拉起吃满 CPU */
 const backoff = (fails) => Math.min(3000 * (2 ** Math.max(0, fails - 1)), 60000);
 
+/**
+ * Go 子进程环境变量：按需注入 GOMEMLIMIT。
+ * 内存小的平台压住上限防 OOM；内存大的平台放宽可减少 GC 开销。
+ * 传 0 / 空 / off 表示不限制。
+ */
+function goEnv(limit) {
+  const env = { ...process.env, GOGC: '50' };
+  if (limit) env.GOMEMLIMIT = limit;
+  else delete env.GOMEMLIMIT;   // 不设 = 交给 Go 按容器可用内存自行判断
+  return env;
+}
+
 function startSingbox() {
   if (DISABLE_SINGBOX) {
     log('DISABLE_SINGBOX=1，跳过 sing-box');
@@ -456,8 +481,8 @@ function startSingbox() {
   singboxProc = spawn(SINGBOX_BIN, ['run', '-c', cfgPath], {
     stdio: ['ignore', 'pipe', 'pipe'],
     // 256MB 小内存：限制 Go 运行时堆，避免和 Node 抢内存被 OOM Killer 杀掉
-    // 上限总和压在 220MiB 以内，容器只有 256MB
-    env: { ...process.env, GOMEMLIMIT: '96MiB', GOGC: '50' },
+    // 内存更大的平台可用 SINGBOX_MEM 放宽，见 CONFIG 注释
+    env: goEnv(SINGBOX_MEM),
   });
   singboxProc.stdout.on('data', (d) => process.stdout.write(`[sing-box] ${d}`));
   singboxProc.stderr.on('data', (d) => process.stderr.write(`[sing-box] ${d}`));
@@ -494,7 +519,7 @@ function startCloudflared() {
   cloudflaredProc = spawn(CLOUDFLARED_BIN, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
     // cloudflared 空载就占 25-35MB，压到 40MiB 会让它在 0.1 vCPU 上频繁 GC
-    env: { ...process.env, GOMEMLIMIT: '64MiB', GOGC: '50' },
+    env: goEnv(CLOUDFLARED_MEM),
   });
   cloudflaredProc.stdout.on('data', (d) => process.stdout.write(`[cloudflared] ${d}`));
   cloudflaredProc.stderr.on('data', (d) => {
@@ -631,6 +656,7 @@ function main() {
   if (PUBLIC_HOST) log(`节点域名：${PUBLIC_HOST}（PUBLIC_HOST 指定）`);
   if (CF_HOSTS.length) log(`优选入口：${CF_HOSTS.map((c) => `${c.host}:${c.port}`).join(', ')}`);
   else log('优选入口：关闭（CF_HOSTS 为空）');
+  log(`内存上限：sing-box=${SINGBOX_MEM || '不限'} cloudflared=${CLOUDFLARED_MEM || '不限'}`);
   if (ARGO_TOKEN && !ARGO_DOMAIN) {
     warn('已填 ARGO_TOKEN 但没填 ARGO_DOMAIN：节点地址无法生成，订阅会返回 503');
   }
