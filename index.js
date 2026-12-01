@@ -18,7 +18,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 
 // ==================================================================
 //  配置区：直接改这里，不需要在平台上加任何环境变量
@@ -47,8 +47,9 @@ const CONFIG = {
 //  以下一般不用动
 // ==================================================================
 
-const PORT = 3000;              // Node 订阅服务
-const SINGBOX_PORT = 3001;      // sing-box 数据面（cloudflared 直接指向这里）
+// 平台可能注入 PORT（如 Railway/Northflank），必须跟随，否则监听端口与映射端口不一致
+const PORT = Number(process.env.PORT || 3000);   // Node 订阅服务
+const SINGBOX_PORT = 3001;                        // sing-box 数据面（cloudflared 直接指向这里）
 const WS_PATH = '/vless';
 const EARLY_DATA = 2048;
 const EARLY_HEADER = 'Sec-WebSocket-Protocol';
@@ -123,9 +124,14 @@ function stripPort(h) {
   return i > 0 && raw.indexOf(':') === i ? raw.slice(0, i) : raw;
 }
 
-/** 入口域名：优先隧道域名，其次请求 Host（早期没有隧道时兜底） */
+/**
+ * 入口域名：必须是隧道域名。
+ * 隧道还没就绪时不能退回请求 Host —— 那是平台域名，Node 已不转发 WebSocket，
+ * 客户端拿到这种节点只会静默失败，所以宁可直接 503。
+ */
 function entryHost(reqHost) {
-  return tunnelDomain || stripPort(reqHost);
+  if (tunnelDomain) return tunnelDomain;
+  return DISABLE_TUNNEL ? stripPort(reqHost) : '';
 }
 
 function buildNodes(reqHost) {
@@ -373,7 +379,10 @@ function startCloudflared() {
   cloudflaredProc.on('exit', (code, signal) => {
     cloudflaredProc = null;
     if (shuttingDown) return;
-    warn(`cloudflared 退出（code=${code} signal=${signal}）`);
+    warn(`cloudflared 退出（code=${code} signal=${signal}），3 秒后重启`);
+    // 临时隧道换了进程就会换域名，先清空，避免订阅继续发旧域名
+    if (!ARGO_TOKEN) tunnelDomain = '';
+    restartTimer = setTimeout(startCloudflared, 3000);
   });
 
   if (ARGO_TOKEN) {
@@ -429,7 +438,15 @@ const server = http.createServer((req, res) => {
 
   if (p === subscriptionPath()) {
     const nodes = buildNodes(req.headers.host);
-    if (!nodes.length) return send(res, 503, 'tunnel not ready yet, retry in a few seconds');
+    if (!nodes.length) {
+      return send(res, 503, [
+        'tunnel not ready',
+        '',
+        ARGO_TOKEN
+          ? '已在 CF 后台把 Public Hostname 指向 http://localhost:3001 了吗？没填 ARGO_DOMAIN 也会导致这个错误。'
+          : '临时隧道还在建立，几秒后再刷新。',
+      ].join('\n'));
+    }
     const target = detectTarget(req, url);
     if (target === 'clash') {
       return send(res, 200, buildClash(nodes), { 'Content-Type': 'text/yaml; charset=utf-8' });
@@ -441,6 +458,16 @@ const server = http.createServer((req, res) => {
   }
 
   return send(res, 404, 'not found');
+});
+
+// 数据面应该直连 3001；若有 WebSocket 打到 3000，多半是 CF 的 hostname 还指着 3000
+let upgradeWarned = false;
+server.on('upgrade', (req, socket) => {
+  try { socket.destroy(); } catch (_) { /* ignore */ }
+  if (upgradeWarned) return;
+  upgradeWarned = true;
+  warn(`收到发往 ${PORT} 的 WebSocket：数据面应直连 ${SINGBOX_PORT}，`
+    + `请把 Cloudflare 的 Public Hostname 改成 http://localhost:${SINGBOX_PORT}`);
 });
 
 // ==================================================================
@@ -461,7 +488,9 @@ function shutdown(signal) {
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('uncaughtException', (e) => { warn('未捕获异常：', e && e.stack ? e.stack : e); process.exit(1); });
+// 订阅服务不该因为单个请求出错就整容器重启（会连带内核一起挂）
+process.on('uncaughtException', (e) => { warn('未捕获异常（继续运行）：', e && e.stack ? e.stack : e); });
+process.on('unhandledRejection', (e) => { warn('未处理的 Promise 拒绝：', e && e.stack ? e.stack : e); });
 
 function main() {
   if (process.argv.includes('--print-config')) {
@@ -469,8 +498,11 @@ function main() {
     return;
   }
 
-  log(`参数：uuid=${UUID} path=${WS_PATH} sub=${subscriptionPath()}`);
-  log(`入口：${ARGO_TOKEN ? '固定隧道' : '临时隧道（未配 ARGO_TOKEN）'}`);
+  log(`参数：uuid=${UUID.slice(0, 8)}… path=${WS_PATH} sub=${subscriptionPath()}`);
+  log(`入口：${ARGO_TOKEN ? `固定隧道 ${ARGO_DOMAIN || '(缺 ARGO_DOMAIN)'}` : '临时隧道'}`);
+  if (ARGO_TOKEN && !ARGO_DOMAIN) {
+    warn('已填 ARGO_TOKEN 但没填 ARGO_DOMAIN：节点地址无法生成，订阅会返回 503');
+  }
 
   startSingbox();
   startCloudflared();
