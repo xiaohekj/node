@@ -231,8 +231,8 @@ SUB_TOKEN: 'mysecret',
 | `SUB_PATH` | `/sub` | 订阅路径 |
 | `SUB_TOKEN` | 空 | 空 = 不校验；填了就要带令牌 |
 | `NODE_NAME` | `subdock` | 节点名前缀 |
-| `PUBLIC_PORTS` | `443,2053` | 客户端连接端口，逗号分隔 |
-| `CF_HOSTS` | 空 | 优选入口，格式 `域名` / `域名:端口` / `域名:端口#备注`，逗号分隔；空 = 关闭 |
+| `PUBLIC_PORTS` | `443` | 客户端连接端口，逗号分隔。`2053` 实测延迟常超 1000ms，需要备用时再改成 `443,2053` |
+| `CF_HOSTS` | `saas.sin.fan` | 优选入口，格式 `域名` / `域名:端口` / `IP:端口#备注`，逗号分隔；填 `none` 关闭 |
 | `PUBLIC_HOST` | 空 | 强制节点域名；空 = 自动用隧道域名 |
 | `TUNNEL_PROTOCOL` | `http2` | 隧道协议：`http2` / `quic` / `auto`。容器网络对 UDP 限速时保持 http2 |
 | `WS_PATH` | `/ws` | WebSocket 路径，改动后客户端要重新拉订阅 |
