@@ -84,7 +84,8 @@ const pick = (key, fallback = '') => {
 
 const UUID = pick('UUID', CONFIG.UUID);
 const ARGO_TOKEN = pick('ARGO_TOKEN', CONFIG.ARGO_TOKEN);
-const ARGO_DOMAIN = pick('ARGO_DOMAIN', CONFIG.ARGO_DOMAIN).toLowerCase().replace(/^https?:\/\//, '');
+const ARGO_DOMAIN = pick('ARGO_DOMAIN', CONFIG.ARGO_DOMAIN)
+  .toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
 const SUB_PATH = (pick('SUB_PATH', CONFIG.SUB_PATH).replace(/\/+$/, '') || '/sub').replace(/^(?!\/)/, '/');
 const RAW_SUB_TOKEN = pick('SUB_TOKEN', CONFIG.SUB_TOKEN);
 const SUB_TOKEN = ['none', 'off', '0', 'false', '-'].includes(RAW_SUB_TOKEN.toLowerCase()) ? '' : RAW_SUB_TOKEN;
@@ -115,7 +116,7 @@ const CF_HOSTS = (() => {
       // 支持 [IPv6]:端口 与 域名:端口
       const v6 = /^\[([^\]]+)\]:(\d+)$/.exec(item);
       const v4 = /^([^:]+):(\d+)$/.exec(item);
-      if (v6) { host = `[${v6[1]}]`; port = Number(v6[2]); }
+      if (v6) { host = v6[1]; port = Number(v6[2]); }   // 去掉方括号，Clash/sing-box 要裸地址
       else if (v4) { host = v4[1]; port = Number(v4[2]); }
       host = host.toLowerCase();
       if (!host || !(port > 0 && port < 65536)) return null;
@@ -194,22 +195,23 @@ function buildNodes(reqHost) {
   const host = entryHost(reqHost);
   if (!host) return [];
 
-  const nodes = PUBLIC_PORTS.map((port) => ({
-    name: `${NODE_NAME}-${port}`,
-    server: host,
-    port,
+  // 优选节点排在前面：国内以它为主，客户端列表里一眼能选到
+  const nodes = CF_HOSTS.map((cf) => ({
+    name: cf.name,
+    server: cf.host,
+    port: cf.port,
     sni: host,
     hostHeader: host,
     wsPath: WS_PATH,
     uuid: UUID,
   }));
 
-  // 优选入口：server 换成 CF 前置域名，SNI/Host 仍是自己的域名（CF 按 SNI 回源）
-  for (const cf of CF_HOSTS) {
+  // 兜底：直连隧道域名的节点
+  for (const port of PUBLIC_PORTS) {
     nodes.push({
-      name: cf.name,
-      server: cf.host,
-      port: cf.port,
+      name: `${NODE_NAME}-${port}`,
+      server: host,
+      port,
       sni: host,
       hostHeader: host,
       wsPath: WS_PATH,
@@ -338,7 +340,9 @@ function buildV2ray(nodes) {
       host: n.hostHeader,
       path: `${n.wsPath}?ed=${EARLY_DATA}`,
     });
-    return `vless://${n.uuid}@${n.server}:${n.port}?${q.toString()}#${encodeURIComponent(n.name)}`;
+    // URI 里的 IPv6 必须带方括号，Clash/sing-box 的 server 字段则要裸地址
+    const hostPart = n.server.includes(':') ? `[${n.server}]` : n.server;
+    return `vless://${n.uuid}@${hostPart}:${n.port}?${q.toString()}#${encodeURIComponent(n.name)}`;
   }).join('\n') + '\n';
 }
 
@@ -369,9 +373,19 @@ function buildSingbox(nodes) {
   outbounds.push({ type: 'direct', tag: 'direct' });
   return {
     log: { level: 'info', timestamp: true },
+    // sing-box 1.13+ 要求：出站 server 是域名时必须有 default_domain_resolver
+    dns: {
+      servers: [{ tag: 'dns-local', type: 'local' }],
+      final: 'dns-local',
+    },
     inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 }],
     outbounds,
-    route: { rules: [{ action: 'sniff' }], final: 'proxy', auto_detect_interface: true },
+    route: {
+      rules: [{ action: 'sniff' }],
+      final: 'proxy',
+      default_domain_resolver: 'dns-local',
+      auto_detect_interface: true,
+    },
   };
 }
 
@@ -541,13 +555,7 @@ const server = http.createServer((req, res) => {
   if (p === subscriptionPath()) {
     const nodes = buildNodes(req.headers.host);
     if (!nodes.length) {
-      return send(res, 503, [
-        'tunnel not ready',
-        '',
-        ARGO_TOKEN
-          ? '已在 CF 后台把 Public Hostname 指向 http://127.0.0.1:3001 了吗？没填 ARGO_DOMAIN 也会导致这个错误。'
-          : '临时隧道还在建立，几秒后再刷新。',
-      ].join('\n'));
+      return send(res, 503, 'service initializing\n');
     }
     const target = detectTarget(req, url);
     if (target === 'clash') {

@@ -28,6 +28,14 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
+      - name: 校验输入
+        run: |
+          if [ "${{ github.event.inputs.latest }}" != "true" ] && [ -z "${{ github.event.inputs.tag }}" ]; then
+            echo "::error::必须勾选 latest 或填写 tag，否则镜像没有任何标签"
+            exit 1
+          fi
+          echo "tag=${{ github.event.inputs.tag }} latest=${{ github.event.inputs.latest }}"
+
       - name: 检出代码
         uses: actions/checkout@v4
 
@@ -154,8 +162,15 @@ jobs:
             if (outs.length !== 4) { console.error("节点数应为 4，实际 " + outs.length); process.exit(1); }
             const tags = j.outbounds.map((o) => o.tag);
             if (new Set(tags).size !== tags.length) { console.error("存在重复 tag"); process.exit(1); }
-            console.log("sing-box 出站 " + outs.length + " 个，tag 无重复");
+            if (!j.route || !j.route.default_domain_resolver) { console.error("缺少 route.default_domain_resolver，1.13+ 客户端会拒启"); process.exit(1); }
+            if (!j.dns || !Array.isArray(j.dns.servers) || j.dns.servers.length === 0) { console.error("缺少 dns.servers"); process.exit(1); }
+            console.log("sing-box 出站 " + outs.length + " 个，tag 无重复，dns 已配置");
           '
+
+          # 用容器内的真实内核校验这份客户端配置（内核升级破坏格式时这里会红）
+          docker cp /tmp/sub.json subdock:/tmp/client.json
+          docker exec subdock sing-box check -c /tmp/client.json
+          echo "客户端配置通过真实内核校验"
 
       - name: 输出容器日志
         if: always()
