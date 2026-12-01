@@ -14,13 +14,11 @@
  */
 
 const http = require('node:http');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
-const yaml = require('js-yaml');
 
-const VERSION = require('./package.json').version;
+const VERSION = '3.0.0';
 
 // ==================================================================
 //  配置区：直接改这里，不需要在平台上加任何环境变量
@@ -161,6 +159,41 @@ function prune(v) {
   return v;
 }
 
+// 极简 YAML 输出：Clash 配置结构固定，不需要通用 YAML 库（省掉整个 npm 依赖）
+function yamlScalar(v) {
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  const s = String(v);
+  if (s === '') return '""';
+  const needQuote = /[:#[\]{}&*!|>'"%@,`]/.test(s) || /^\s|\s$/.test(s) || /^[-?]/.test(s);
+  if (!needQuote) return s;
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function toYaml(value, indent = 0) {
+  const pad = ' '.repeat(indent);
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      if (item && typeof item === 'object') {
+        const inner = toYaml(item, indent + 2).split('\n');
+        return `${pad}- ${inner[0].slice(indent + 2)}${inner.length > 1 ? `\n${inner.slice(1).join('\n')}` : ''}`;
+      }
+      return `${pad}- ${yamlScalar(item)}`;
+    }).join('\n');
+  }
+  if (value && typeof value === 'object') {
+    return Object.entries(value).map(([k, v]) => {
+      const key = yamlScalar(k);
+      if (v && typeof v === 'object') {
+        if (Array.isArray(v) && v.length === 0) return `${pad}${key}: []`;
+        if (!Array.isArray(v) && Object.keys(v).length === 0) return `${pad}${key}: {}`;
+        return `${pad}${key}:\n${toYaml(v, indent + 2)}`;
+      }
+      return `${pad}${key}: ${yamlScalar(v)}`;
+    }).join('\n');
+  }
+  return `${pad}${yamlScalar(value)}`;
+}
+
 function buildClash(nodes) {
   const proxies = nodes.map((n) => prune({
     name: n.name,
@@ -182,7 +215,7 @@ function buildClash(nodes) {
     },
   }));
   const names = proxies.map((p) => p.name);
-  return yaml.dump(prune({
+  return toYaml(prune({
     'mixed-port': 7890,
     'allow-lan': false,
     mode: 'rule',
@@ -210,7 +243,7 @@ function buildClash(nodes) {
       'GEOIP,CN,DIRECT',
       'MATCH,🚀 节点选择',
     ],
-  }), { lineWidth: -1, noRefs: true });
+  }));
 }
 
 function buildV2ray(nodes) {

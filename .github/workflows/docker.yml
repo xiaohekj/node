@@ -95,9 +95,8 @@ jobs:
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}@${{ needs.build.outputs.digest }}"
           echo "使用镜像 $IMAGE"
           docker run -d --name subdock -p 3000:3000 \
-            -e SEED=smoke-test-seed-0123456789 \
-            -e SUB_TOKEN=smoketoken000000000000 \
-            -e PUBLIC_HOST=127.0.0.1 \
+            -e ARGO_DOMAIN=smoke.example.com \
+            -e DISABLE_TUNNEL=1 \
             "$IMAGE"
 
       - name: 等待健康检查
@@ -118,13 +117,13 @@ jobs:
           set -e
           code_root=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/)
           code_bad=$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:3000/sub/does-not-exist')
-          code_sub=$(curl -s -o /tmp/sub.b64 -w '%{http_code}' 'http://127.0.0.1:3000/sub/smoketoken000000000000')
+          code_sub=$(curl -s -o /tmp/sub.b64 -w '%{http_code}' 'http://127.0.0.1:3000/sub')
           code_clash=$(curl -s -o /tmp/sub.yaml -w '%{http_code}' \
-            -A 'clash-verge/v2.0.0' 'http://127.0.0.1:3000/sub/smoketoken000000000000')
+            -A 'clash-verge/v2.0.0' 'http://127.0.0.1:3000/sub')
           echo "GET / => $code_root"
           echo "GET /sub/<invalid> => $code_bad"
-          echo "GET /sub/<valid> => $code_sub"
-          echo "GET /sub/<valid> (clash UA) => $code_clash"
+          echo "GET /sub => $code_sub"
+          echo "GET /sub (clash UA) => $code_clash"
           test "$code_root" = "200"
           test "$code_bad" = "404"
           test "$code_sub" = "200"
@@ -133,6 +132,7 @@ jobs:
           head -c 120 /tmp/sub.txt; echo
           grep -q '^vless://' /tmp/sub.txt
           grep -q 'type=ws' /tmp/sub.txt
+          grep -q 'smoke.example.com' /tmp/sub.txt
           grep -q 'proxies:' /tmp/sub.yaml
           grep -q 'proxy-groups:' /tmp/sub.yaml
 

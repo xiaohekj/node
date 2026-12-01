@@ -111,7 +111,7 @@ Actions → `docker` → Run workflow，`tag` 填版本号（如 `v3.0.0`）。
 | `node --check index.js` | 通过 |
 | `node index.js --print-config` | 单入站 `vless@3001 /vless`，出站 `direct` |
 | 功能测试（12 项断言） | **12 通过 / 0 失败** |
-| `bash -n argosbx.sh` | 通过 |
+| Clash YAML 能被 js-yaml 正常解析 | 通过（自写序列化器，无第三方依赖） |
 
 覆盖：healthz 字段、节点数（443+2053）、隧道域名识别、无令牌模式、`/sub` 三种格式、UUID 与地址正确、错误路径 404。
 
@@ -130,6 +130,18 @@ Actions → `docker` → Run workflow，`tag` 填版本号（如 `v3.0.0`）。
 - 无管理后台、无二维码。
 - `CONFIG.UUID` 是公开的，知道域名的人就能用你的节点；要保护就给 `SUB_TOKEN` 填一串。
 
-## 8. 许可证
+## 8. 文件清单
+
+| 文件 | 作用 |
+|---|---|
+| `index.js` | 全部逻辑：CONFIG 配置区、sing-box 编排、订阅三种格式 |
+| `Dockerfile` | Alpine + node + sing-box + cloudflared |
+| `.github/workflows/docker.yml` | 手动触发的多架构构建与冒烟测试 |
+| `.gitattributes` | 强制 LF，防止 Dockerfile 被 CRLF 破坏 |
+| `README.md` | 本文档 |
+
+**没有 npm 依赖**，构建时不需要 `npm install`，也没有 `node_modules`。Clash 的 YAML 由 `index.js` 内部一个 40 行的序列化器生成。
+
+## 9. 许可证
 
 MIT
